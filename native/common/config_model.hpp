@@ -36,23 +36,25 @@ struct FocusSchedule {
 };
 
 struct AccountabilityConfig {
-    // "partner_pin" (easiest offline), "time_delay" (zero setup), "email", "email_and_delay", "none"
-    std::string mode = "email";
+    // "mobile_app" (default via Qayd Android), "partner_pin" (offline), "time_delay" (zero setup), "none"
+    std::string mode = "mobile_app";
     std::string partnerName;
-    std::string partnerEmail;
-    std::string smtpHost = "smtp.gmail.com";
-    uint16_t smtpPort = 587;
-    std::string smtpUsername;
-    std::string smtpPasswordEncB64; // DPAPI-protected
-    bool smtpUseTls = true;
-    bool emailVerified = false;     // Hard email lock only arms after a test email succeeds!
-    int timeDelayMinutes = 1440;    // 24h fallback/delay
+    std::string ownerAccountEmail;       // Display only (protected user's Supabase account email)
+    std::string partnerAccountEmail;     // Display only (partner's Supabase account email)
+    std::string partnerLinkId;           // Supabase partner_links UUID
+    std::string partnerLinkStatus = "none"; // "none" | "pending" | "active" | "rejected" | "revoked" | "expired"
+    std::string partnerSignPubKeyHex;    // 128 hex chars (64 bytes raw X||Y ECDSA P-256)
+    std::string partnerKeyId;            // Supabase partner_devices UUID
+    std::string supabaseDeviceUuid;      // Supabase devices UUID
+    std::string deviceTokenEncB64;       // DPAPI-protected per-device secret token (NEVER exposed to UI!)
+    bool pendingRecoveryConsumedAlert = false; // Queued alert after offline recovery code use
+    int timeDelayMinutes = 1440;         // 24h fallback/delay
     std::string deviceId;
-    std::string partnerSecretEncB64; // DPAPI-protected master secret for offline/email HMAC codes
-    std::string partnerPinSaltHex;   // Random salt for Partner secret PIN
-    std::string partnerPinHashHex;   // SHA-256(salt + ":" + pin)
-    std::string recoveryCodeSaltHex; // Random salt for one-time offline Partner Recovery Code
-    std::string recoveryCodeHashHex; // SHA-256(salt + ":" + UPPER(cleanRecoveryCode))
+    std::string partnerSecretEncB64;     // DPAPI-protected master secret
+    std::string partnerPinSaltHex;       // Random salt for Partner secret PIN
+    std::string partnerPinHashHex;       // SHA-256(salt + ":" + pin)
+    std::string recoveryCodeSaltHex;     // Random salt for one-time offline Partner Recovery Code
+    std::string recoveryCodeHashHex;     // SHA-256(salt + ":" + UPPER(cleanRecoveryCode))
 };
 
 struct ShieldConfig {

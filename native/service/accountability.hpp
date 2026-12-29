@@ -11,9 +11,9 @@
 #include "../common/config_model.hpp"
 #include "../common/json_lite.hpp"
 #include "../common/win_crypto.hpp"
-#include "smtp_mailer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <ctime>
@@ -23,20 +23,43 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace qayd::accountability {
 
 struct PendingChallenge {
     std::string requestId;
+    std::string remoteRequestUuid;
     std::string action;
     std::string detail;
-    std::string targetJson; // Serialized payload for single-purpose scoped execution
+    std::string targetJson;     // Serialized payload for single-purpose scoped execution
+    std::string targetSha256;   // Lowercase 64-hex SHA-256(targetJson)
+    std::string mode;           // "mobile_app" | "partner_pin" | "time_delay"
     uint64_t createdEpoch = 0;
-    uint64_t expiryEpoch = 0;
+    uint64_t expiryEpoch = 0;   // Only for unanswered pending request (24h); approved NEVER expires!
     uint64_t readyAfterTickMs = 0; // Monotonic guard for TimeDelay against clock rollback
     uint64_t readyAtEpoch = 0;     // Wall/network UTC backup across reboots
     std::string expectedCodeSaltHex;
-    std::string expectedCodeHashHex; // SHA-256(salt + ":" + UPPER(code)) — NEVER plaintext!
+    std::string expectedCodeHashHex;
+};
+
+struct RemoteDecision {
+    std::string remoteRequestUuid;
+    std::string requestCode;
+    std::string actionType;
+    std::string targetSha256;
+    std::string status;         // "approved" | "denied" | "expired"
+    std::string signatureP1363B64;
+    std::string partnerKeyId;
+    uint64_t decidedAt = 0;
+};
+
+struct DecisionEvent {
+    std::string requestId;
+    std::string action;
+    std::string label;
+    std::string status;         // "approved" | "denied" | "expired" | "linked" | "unlinked" | "key_rotated"
+    std::string message;
 };
 
 struct ActiveUnlockSession {
@@ -56,6 +79,7 @@ public:
     struct ChallengeResult {
         bool ok = false;
         std::string requestId;
+        std::string targetSha256;
         uint64_t readyDelaySeconds = 0;
         std::string message;
     };
@@ -71,10 +95,36 @@ public:
         return GetTickCount64();
     }
 
-    // Queries an HTTPS Date header over TLS to defeat Windows clock-forward tampering on time_delay.
-    // Returns 0 if offline.
+    static std::string Sha256HexLower(const std::string& input) {
+        return crypto::ToHex(crypto::Sha256(input.data(), input.size()));
+    }
+
+    // Must match Supabase Edge Functions & Android Kotlin byte-for-byte!
+    // Approved decisions NEVER expire before first consumption (no apply_expires_at field).
+    static std::string BuildCanonicalDecisionPayload(const std::string& requestCode,
+                                                     const std::string& deviceCode,
+                                                     const std::string& actionType,
+                                                     const std::string& targetSha256Lower,
+                                                     const std::string& decision,
+                                                     uint64_t decidedAt) {
+        return "v1|" + requestCode + "|" + deviceCode + "|" + actionType + "|" +
+               model::ToLowerAscii(targetSha256Lower) + "|" + decision + "|" +
+               std::to_string(decidedAt);
+    }
+
+    static bool VerifyDecisionSignature(const std::string& pubKeyXYHex,
+                                        const std::string& canonicalPayload,
+                                        const std::string& sigP1363B64) {
+        auto keyBytes = crypto::HexDecode(pubKeyXYHex);
+        if (keyBytes.size() != 64) return false;
+        std::array<uint8_t, 64> pubXY{};
+        std::copy(keyBytes.begin(), keyBytes.end(), pubXY.begin());
+        return crypto::VerifyEcdsaP256Signature(
+            canonicalPayload.data(), canonicalPayload.size(), sigP1363B64, pubXY);
+    }
+
     static uint64_t FetchTrustedNetworkEpochSec() {
-        HINTERNET hSession = WinHttpOpen(L"QaydTimeCheck/2.6",
+        HINTERNET hSession = WinHttpOpen(L"QaydTimeCheck/3.0",
                                          WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                          WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hSession) return 0;
@@ -96,7 +146,6 @@ public:
                             ULARGE_INTEGER uli{};
                             uli.LowPart = ft.dwLowDateTime;
                             uli.HighPart = ft.dwHighDateTime;
-                            // Windows FILETIME epoch (1601) -> Unix epoch (1970)
                             if (uli.QuadPart >= 116444736000000000ULL) {
                                 netEpoch = (uli.QuadPart - 116444736000000000ULL) / 10000000ULL;
                             }
@@ -114,11 +163,7 @@ public:
     static uint64_t EffectiveNowEpochSec() {
         uint64_t localEp = NowEpochSec();
         uint64_t netEp = FetchTrustedNetworkEpochSec();
-        if (netEp > 0) {
-            // Always prefer trusted network UTC when available!
-            return netEp;
-        }
-        return localEp;
+        return (netEp > 0) ? netEp : localEp;
     }
 
     static std::string HashSecretWithSalt(const std::string& saltHex, const std::string& secret) {
@@ -134,6 +179,38 @@ public:
         if (acc.partnerPinSaltHex.empty() || acc.partnerPinHashHex.empty() || pin.empty()) return false;
         std::string computed = HashPartnerPin(acc.partnerPinSaltHex, pin);
         return crypto::ConstantTimeEquals(computed, acc.partnerPinHashHex);
+    }
+
+    void PushDecisionEvent(DecisionEvent ev) {
+        std::lock_guard lk(eventsMu_);
+        decisionEvents_.push_back(std::move(ev));
+        if (decisionEvents_.size() > 30) {
+            decisionEvents_.erase(decisionEvents_.begin());
+        }
+    }
+
+    json::Array DrainDecisionEvents() {
+        std::lock_guard lk(eventsMu_);
+        json::Array arr;
+        for (const auto& ev : decisionEvents_) {
+            json::Object o;
+            o["requestId"] = ev.requestId;
+            o["action"] = ev.action;
+            o["label"] = ev.label;
+            o["status"] = ev.status;
+            o["message"] = ev.message;
+            arr.emplace_back(std::move(o));
+        }
+        decisionEvents_.clear();
+        return arr;
+    }
+
+    bool HasPendingMobileChallenge() {
+        std::lock_guard lk(mu_);
+        for (const auto& [id, ch] : challenges_) {
+            if (ch.mode == "mobile_app") return true;
+        }
+        return false;
     }
 
     void PersistPendingChallenges(const wchar_t* pathOverride = nullptr) {
@@ -152,16 +229,18 @@ public:
         for (const auto& [id, ch] : challenges_) {
             json::Object o;
             o["requestId"] = ch.requestId;
+            o["remoteRequestUuid"] = ch.remoteRequestUuid;
             o["action"] = ch.action;
             o["detail"] = ch.detail;
             o["targetJson"] = ch.targetJson;
+            o["targetSha256"] = ch.targetSha256;
+            o["mode"] = ch.mode;
             o["createdEpoch"] = static_cast<int64_t>(ch.createdEpoch);
             o["expiryEpoch"] = static_cast<int64_t>(ch.expiryEpoch);
             int64_t remSec = (ch.readyAfterTickMs > nowTick)
                                  ? static_cast<int64_t>((ch.readyAfterTickMs - nowTick) / 1000ULL)
                                  : 0;
             o["readyAtEpoch"] = static_cast<int64_t>(ch.readyAtEpoch > 0 ? ch.readyAtEpoch : (nowEp + remSec));
-            // SECURITY: Only salted SHA-256 hash is ever persisted — NEVER plaintext expectedCode!
             o["expectedCodeSaltHex"] = ch.expectedCodeSaltHex;
             o["expectedCodeHashHex"] = ch.expectedCodeHashHex;
             arr.emplace_back(std::move(o));
@@ -176,7 +255,6 @@ public:
             ofs.flush();
         }
         MoveFileExW(tmpPath.c_str(), path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-        // Lock pending_unlock.json strictly to SYSTEM only (Users & Admins cannot read it!)
         if (!pathOverride) {
             acl::LockNtfsPath(path, false);
         }
@@ -211,16 +289,18 @@ public:
             if (!item.IsObject()) continue;
             PendingChallenge ch;
             ch.requestId = item.Get("requestId").AsString();
+            ch.remoteRequestUuid = item.Get("remoteRequestUuid").AsString();
             ch.action = item.Get("action").AsString();
             ch.detail = item.Get("detail").AsString();
             ch.targetJson = item.Get("targetJson").AsString();
+            ch.targetSha256 = item.Get("targetSha256").AsString();
+            ch.mode = item.Get("mode").AsString("mobile_app");
             ch.createdEpoch = static_cast<uint64_t>(item.Get("createdEpoch").AsInt(0));
             ch.expiryEpoch = static_cast<uint64_t>(item.Get("expiryEpoch").AsInt(0));
             ch.readyAtEpoch = static_cast<uint64_t>(item.Get("readyAtEpoch").AsInt(0));
             ch.readyAfterTickMs = (ch.readyAtEpoch > nowEp) ? (nowTick + (ch.readyAtEpoch - nowEp) * 1000ULL) : nowTick;
             ch.expectedCodeSaltHex = item.Get("expectedCodeSaltHex").AsString();
             ch.expectedCodeHashHex = item.Get("expectedCodeHashHex").AsString();
-            // Reject legacy plaintext-code pending entries cleanly
             if (!ch.requestId.empty()) challenges_[ch.requestId] = ch;
         }
     }
@@ -234,6 +314,7 @@ public:
             o["requestId"] = ch.requestId;
             o["action"] = ch.action;
             o["detail"] = ch.detail;
+            o["mode"] = ch.mode;
             int64_t rem = (ch.readyAfterTickMs > nowTick)
                               ? static_cast<int64_t>((ch.readyAfterTickMs - nowTick) / 1000ULL)
                               : 0;
@@ -244,12 +325,79 @@ public:
         return arr;
     }
 
-    bool CancelChallenge(const std::string& requestId) {
+    bool CancelChallenge(const std::string& requestId, std::string* outMode = nullptr) {
         if (requestId.empty()) return false;
         std::lock_guard lk(mu_);
-        size_t removed = challenges_.erase(requestId);
-        if (removed > 0) PersistPendingChallenges();
-        return removed > 0;
+        auto it = challenges_.find(requestId);
+        if (it == challenges_.end()) return false;
+        if (outMode) *outMode = it->second.mode;
+        challenges_.erase(it);
+        PersistPendingChallenges();
+        return true;
+    }
+
+    static std::string GenerateRequestId() {
+        std::string reqId = crypto::ToHex(crypto::RandomBytes(4));
+        for (char& c : reqId) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return reqId;
+    }
+
+    void RegisterMobileChallenge(const PendingChallenge& ch, bool skipPersistForTest = false) {
+        std::lock_guard lk(mu_);
+        challenges_[ch.requestId] = ch;
+        if (!skipPersistForTest) PersistPendingChallenges();
+    }
+
+    // Verifies an incoming signed decision from Supabase against the local pending challenge.
+    // Approved decisions NEVER expire before consumption (single-use only!).
+    bool ConsumeRemoteDecision(const model::AccountabilityConfig& acc,
+                               const RemoteDecision& dec,
+                               PendingChallenge& outChallenge,
+                               std::string& outError,
+                               bool skipPersistForTest = false) {
+        std::lock_guard lk(mu_);
+        auto it = challenges_.find(dec.requestCode);
+        if (it == challenges_.end()) {
+            outError = "Unknown or already consumed requestCode";
+            return false;
+        }
+        const PendingChallenge& ch = it->second;
+        if (dec.status == "expired") {
+            outChallenge = ch;
+            challenges_.erase(it);
+            if (!skipPersistForTest) PersistPendingChallenges();
+            return true;
+        }
+        if (dec.status != "approved" && dec.status != "denied") {
+            outError = "Invalid decision status";
+            return false;
+        }
+        if (dec.actionType != ch.action) {
+            outError = "Action mismatch";
+            return false;
+        }
+        if (model::ToLowerAscii(dec.targetSha256) != model::ToLowerAscii(ch.targetSha256)) {
+            outError = "Target hash mismatch";
+            return false;
+        }
+        if (acc.partnerSignPubKeyHex.size() != 128) {
+            outError = "Missing partner public key";
+            return false;
+        }
+        std::string canonical = BuildCanonicalDecisionPayload(
+            dec.requestCode, acc.deviceId, dec.actionType, dec.targetSha256,
+            dec.status, dec.decidedAt);
+        if (!VerifyDecisionSignature(acc.partnerSignPubKeyHex, canonical, dec.signatureP1363B64)) {
+            outError = "ECDSA P-256 signature verification failed";
+            return false;
+        }
+
+        failedAttempts_ = 0;
+        lockoutUntilTickMs_ = 0;
+        outChallenge = ch;
+        challenges_.erase(it);
+        if (!skipPersistForTest) PersistPendingChallenges();
+        return true;
     }
 
     ChallengeResult CreateChallenge(const model::ShieldConfig& cfg,
@@ -271,18 +419,22 @@ public:
             return res;
         }
 
+        std::string normalizedTarget = targetJson.empty() ? "{}" : targetJson;
+        std::string targetHash = Sha256HexLower(normalizedTarget);
+
         if (mode == "partner_pin") {
             if (cfg.accountability.partnerPinHashHex.empty()) {
                 res.message = "لم يتم تعيين رمز شريك الأمان بعد.";
                 return res;
             }
-            std::string reqId = crypto::ToHex(crypto::RandomBytes(4));
-            for (char& c : reqId) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            std::string reqId = GenerateRequestId();
             PendingChallenge ch;
             ch.requestId = reqId;
             ch.action = action;
             ch.detail = detail;
-            ch.targetJson = targetJson;
+            ch.targetJson = normalizedTarget;
+            ch.targetSha256 = targetHash;
+            ch.mode = "partner_pin";
             ch.createdEpoch = NowEpochSec();
             ch.expiryEpoch = ch.createdEpoch + 3600;
             ch.readyAfterTickMs = NowTickMs();
@@ -294,98 +446,45 @@ public:
             }
             res.ok = true;
             res.requestId = reqId;
+            res.targetSha256 = targetHash;
             res.readyDelaySeconds = 0;
             res.message = "أدخل الرمز السري الخاص بشريك الأمان لإتمام الطلب.";
             return res;
         }
 
-        std::string secretHex = crypto::DpapiUnprotectString(cfg.accountability.partnerSecretEncB64);
-        if (secretHex.empty()) {
-            res.message = "Accountability secret is unavailable.";
+        if (mode == "time_delay") {
+            std::string reqId = GenerateRequestId();
+            uint64_t nowEp = EffectiveNowEpochSec();
+            uint64_t delaySec = static_cast<uint64_t>(std::max(1, cfg.accountability.timeDelayMinutes)) * 60ULL;
+            PendingChallenge ch;
+            ch.requestId = reqId;
+            ch.action = action;
+            ch.detail = detail;
+            ch.targetJson = normalizedTarget;
+            ch.targetSha256 = targetHash;
+            ch.mode = "time_delay";
+            ch.createdEpoch = nowEp;
+            ch.expiryEpoch = 0; // Time delay challenge stays valid until consumed once ready
+            ch.readyAtEpoch = nowEp + delaySec;
+            ch.readyAfterTickMs = NowTickMs() + delaySec * 1000ULL;
+            {
+                std::lock_guard lk(mu_);
+                challenges_[reqId] = ch;
+                PersistPendingChallenges();
+            }
+            res.ok = true;
+            res.requestId = reqId;
+            res.targetSha256 = targetHash;
+            res.readyDelaySeconds = delaySec;
+            res.message = "بدأ مؤقت التهدئة. يرجى الانتظار حتى انتهاء المهلة.";
             return res;
         }
-        std::vector<uint8_t> secretBytes(secretHex.begin(), secretHex.end());
 
-        std::string reqId = crypto::ToHex(crypto::RandomBytes(4));
-        for (char& c : reqId) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-
-        uint64_t nowEp = EffectiveNowEpochSec();
-        uint64_t expEp = nowEp + 900; // 15 min validity for code
-        std::string code = crypto::ComputeUnlockCode(
-            secretBytes, cfg.accountability.deviceId, reqId, action, expEp);
-
-        uint64_t delaySec = 0;
-        if (mode == "time_delay" || mode == "email_and_delay") {
-            delaySec = static_cast<uint64_t>(std::max(1, cfg.accountability.timeDelayMinutes)) * 60ULL;
-        }
-
-        std::string saltHex = crypto::ToHex(crypto::RandomBytes(16));
-        std::string codeHashHex = HashSecretWithSalt(saltHex, code);
-
-        PendingChallenge ch;
-        ch.requestId = reqId;
-        ch.action = action;
-        ch.detail = detail;
-        ch.targetJson = targetJson;
-        ch.createdEpoch = nowEp;
-        ch.expiryEpoch = expEp;
-        ch.readyAtEpoch = nowEp + delaySec;
-        ch.readyAfterTickMs = NowTickMs() + delaySec * 1000ULL;
-        ch.expectedCodeSaltHex = saltHex;
-        ch.expectedCodeHashHex = codeHashHex;
-
-        if (mode == "email" || mode == "email_and_delay") {
-            if (cfg.accountability.partnerEmail.empty() || cfg.accountability.smtpHost.empty()) {
-                res.message = "لم يتم ضبط بريد شريك الأمان بعد.";
-                return res;
-            }
-            std::string smtpPass = crypto::DpapiUnprotectString(cfg.accountability.smtpPasswordEncB64);
-            smtp::EmailRequest mail;
-            mail.smtpHost = cfg.accountability.smtpHost;
-            mail.smtpPort = cfg.accountability.smtpPort;
-            mail.username = cfg.accountability.smtpUsername;
-            mail.password = smtpPass;
-            mail.useTls = cfg.accountability.smtpUseTls;
-            mail.fromEmail = cfg.accountability.smtpUsername;
-            mail.toEmail = cfg.accountability.partnerEmail;
-            mail.subjectUtf8 = "قَيد (Qayd) — طلب موافقة محدد [" + reqId + "]";
-            mail.bodyUtf8 =
-                "السلام عليكم،\n\n"
-                "طلب صاحب الجهاز موافقتك على إجراء واحد محدد فقط داخل برنامج قَيد (Qayd):\n\n"
-                "▸ الإجراء المطلوب فقط: " + (detail.empty() ? action : detail) + "\n"
-                "▸ رقم الطلب: " + reqId + "\n"
-                "▸ معرّف الجهاز: " + cfg.accountability.deviceId + "\n\n"
-                "لن يفتح هذا الرمز أي إعداد آخر — سينفّذ الإجراء المذكور أعلاه وحده فقط!\n\n"
-                "إذا كنت موافقاً، أرسل له رمز الموافقة التالي (صالح لمدة 15 دقيقة):\n"
-                + code + "\n\n"
-                "إذا لم توافق، تجاهل هذه الرسالة ولن يتغير شيء على الجهاز.\n";
-
-            auto sendRes = smtp::SendEmail(mail);
-            SecureZeroMemory(code.data(), code.size());
-            if (!sendRes.success) {
-                res.message = "Email dispatch failed: " + sendRes.error;
-                return res;
-            }
-        } else {
-            SecureZeroMemory(code.data(), code.size());
-        }
-
-        {
-            std::lock_guard lk(mu_);
-            challenges_[reqId] = ch;
-            PersistPendingChallenges();
-        }
-
-        res.ok = true;
-        res.requestId = reqId;
-        res.readyDelaySeconds = delaySec;
-        res.message = (mode == "time_delay")
-                          ? "بدأ مؤقت التهدئة. يرجى الانتظار حتى انتهاء المهلة."
-                          : "تم إرسال طلب الموافقة إلى بريد شريك الأمان.";
+        // mode == "mobile_app" (actual network dispatch happens via PartnerSyncManager in PipeServer)
+        res.message = "استخدم مسار تطبيق قَيد للجوال لإرسال هذا الطلب.";
         return res;
     }
 
-    // Registers a failed verification attempt and triggers 15-min lockout after 5 misses.
     void RecordFailedAttemptLocked(std::string& outError, bool skipSleep = false) {
         if (!skipSleep) Sleep(300);
         ++failedAttempts_;
@@ -415,7 +514,6 @@ public:
         return false;
     }
 
-    // Used for both production verification & unit tests (set skipSleepForTest=true in unit tests)
     bool VerifyAndConsumeChallenge(const model::AccountabilityConfig& acc,
                                    const std::string& requestId,
                                    const std::string& suppliedCode,
@@ -425,7 +523,6 @@ public:
         std::lock_guard lk(mu_);
         if (CheckLockoutLocked(outError)) return false;
 
-        const std::string& mode = acc.mode;
         auto it = challenges_.find(requestId);
         if (it == challenges_.end()) {
             outError = "رقم الطلب غير موجود أو منتهي الصلاحية.";
@@ -436,41 +533,23 @@ public:
         uint64_t nowTick = NowTickMs();
         uint64_t nowEp = EffectiveNowEpochSec();
 
-        if (mode == "partner_pin") {
+        if (ch.mode == "mobile_app" || acc.mode == "mobile_app") {
+            outError = "هذا الطلب ينتظر قرار شريك الأمان (سماح / رفض) داخل تطبيق قَيد على الجوال.";
+            return false;
+        }
+
+        if (acc.mode == "partner_pin") {
             if (!VerifyPartnerPin(acc, suppliedCode)) {
                 RecordFailedAttemptLocked(outError, skipSleepForTest);
                 return false;
             }
-        } else {
-            if (mode == "time_delay" || mode == "email_and_delay") {
-                if (nowTick < ch.readyAfterTickMs || (ch.readyAtEpoch > 0 && nowEp < ch.readyAtEpoch)) {
-                    uint64_t remTick = (ch.readyAfterTickMs > nowTick) ? ((ch.readyAfterTickMs - nowTick) / 1000ULL) : 0;
-                    uint64_t remEp = (ch.readyAtEpoch > nowEp) ? (ch.readyAtEpoch - nowEp) : 0;
-                    uint64_t rem = std::max(remTick, remEp);
-                    outError = "مؤقت التهدئة ما زال جارياً (" + std::to_string(rem) + " ثانية متبقية).";
-                    return false;
-                }
-            }
-            if (mode == "email" || mode == "email_and_delay") {
-                if (nowEp > ch.expiryEpoch) {
-                    challenges_.erase(it);
-                    PersistPendingChallenges();
-                    outError = "انتهت صلاحية رمز الموافقة. أرسل طلباً جديداً.";
-                    return false;
-                }
-                if (ch.expectedCodeSaltHex.empty() || ch.expectedCodeHashHex.empty()) {
-                    challenges_.erase(it);
-                    PersistPendingChallenges();
-                    outError = "انتهت صلاحية الطلب القديم. أرسل طلباً جديداً.";
-                    return false;
-                }
-                std::string normalized = suppliedCode;
-                for (char& c : normalized) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-                std::string computedHash = HashSecretWithSalt(ch.expectedCodeSaltHex, normalized);
-                if (!crypto::ConstantTimeEquals(computedHash, ch.expectedCodeHashHex)) {
-                    RecordFailedAttemptLocked(outError, skipSleepForTest);
-                    return false;
-                }
+        } else if (acc.mode == "time_delay") {
+            if (nowTick < ch.readyAfterTickMs || (ch.readyAtEpoch > 0 && nowEp < ch.readyAtEpoch)) {
+                uint64_t remTick = (ch.readyAfterTickMs > nowTick) ? ((ch.readyAfterTickMs - nowTick) / 1000ULL) : 0;
+                uint64_t remEp = (ch.readyAtEpoch > nowEp) ? (ch.readyAtEpoch - nowEp) : 0;
+                uint64_t rem = std::max(remTick, remEp);
+                outError = "مؤقت التهدئة ما زال جارياً (" + std::to_string(rem) + " ثانية متبقية).";
+                return false;
             }
         }
 
@@ -518,23 +597,6 @@ public:
         return false;
     }
 
-    // Helper for unit tests to seed a hashed challenge without SMTP
-    void SeedHashedChallengeForTest(const std::string& reqId, const std::string& action, const std::string& plainCode, uint64_t ttlSec = 900) {
-        std::lock_guard lk(mu_);
-        PendingChallenge ch;
-        ch.requestId = reqId;
-        ch.action = action;
-        ch.createdEpoch = NowEpochSec();
-        ch.expiryEpoch = ch.createdEpoch + ttlSec;
-        ch.readyAtEpoch = ch.createdEpoch;
-        ch.readyAfterTickMs = NowTickMs();
-        std::string norm = plainCode;
-        for (char& c : norm) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        ch.expectedCodeSaltHex = crypto::ToHex(crypto::RandomBytes(16));
-        ch.expectedCodeHashHex = HashSecretWithSalt(ch.expectedCodeSaltHex, norm);
-        challenges_[reqId] = ch;
-    }
-
     static std::string NormalizeCodeInput(const std::string& raw) {
         std::string out;
         for (char c : raw) {
@@ -544,7 +606,6 @@ public:
         return out;
     }
 
-    // Generates a single-use human-readable offline recovery code formatted XXXX-XXXX-XXXX-XXXX
     static std::string GenerateFormattedRecoveryCode() {
         std::string b32 = crypto::ToBase32(crypto::RandomBytes(10));
         if (b32.size() > 16) b32.resize(16);
@@ -556,7 +617,6 @@ public:
         return out;
     }
 
-    // Assigns a freshly generated salted SHA-256 hash of a recovery code to cfg (never stores plaintext!).
     static std::string AssignNewRecoveryCode(model::AccountabilityConfig& acc) {
         std::string formatted = GenerateFormattedRecoveryCode();
         std::string clean = NormalizeCodeInput(formatted);
@@ -565,7 +625,6 @@ public:
         return formatted;
     }
 
-    // Verifies the offline recovery code using the exact same brute-force lockout guard.
     bool VerifyRecoveryCode(model::AccountabilityConfig& acc,
                             const std::string& suppliedCode,
                             std::string& outError,
@@ -582,7 +641,6 @@ public:
             RecordFailedAttemptLocked(outError, skipSleepForTest);
             return false;
         }
-        // Single-use: invalidate immediately after successful verification!
         acc.recoveryCodeSaltHex.clear();
         acc.recoveryCodeHashHex.clear();
         failedAttempts_ = 0;
@@ -608,6 +666,9 @@ private:
     int failedAttempts_ = 0;
     uint64_t lockoutUntilTickMs_ = 0;
     BruteForceCallback onBruteForce_;
+
+    std::mutex eventsMu_;
+    std::vector<DecisionEvent> decisionEvents_;
 };
 
 } // namespace qayd::accountability

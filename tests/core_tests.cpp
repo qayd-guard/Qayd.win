@@ -1,15 +1,60 @@
 #include "../native/common/config_model.hpp"
 #include "../native/common/config_serializer.hpp"
+#include "../native/common/supabase_config.hpp"
 #include "../native/common/win_crypto.hpp"
+#include "../native/service/accountability.hpp"
 
 #include <cassert>
 #include <iostream>
 #include <string>
 
+static bool GenerateEcdsaP256KeypairAndSign(const std::string& message,
+                                            std::string& outPubXYHex,
+                                            std::string& outSigP1363B64) {
+    BCRYPT_ALG_HANDLE hAlg = nullptr;
+    BCRYPT_KEY_HANDLE hKey = nullptr;
+    if (BCryptOpenAlgorithmProvider(&hAlg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) != 0) return false;
+    if (BCryptGenerateKeyPair(hAlg, &hKey, 256, 0) != 0) {
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+        return false;
+    }
+    if (BCryptFinalizeKeyPair(hKey, 0) != 0) {
+        BCryptDestroyKey(hKey);
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+        return false;
+    }
+
+    ULONG pubSize = 0;
+    BCryptExportKey(hKey, nullptr, BCRYPT_ECCPUBLIC_BLOB, nullptr, 0, &pubSize, 0);
+    std::vector<uint8_t> pubBlob(pubSize);
+    if (BCryptExportKey(hKey, nullptr, BCRYPT_ECCPUBLIC_BLOB, pubBlob.data(), pubSize, &pubSize, 0) != 0 ||
+        pubBlob.size() != 72) {
+        BCryptDestroyKey(hKey);
+        BCryptCloseAlgorithmProvider(hAlg, 0);
+        return false;
+    }
+    std::vector<uint8_t> xy(pubBlob.begin() + 8, pubBlob.end());
+    outPubXYHex = qayd::crypto::ToHex(xy);
+
+    auto digest = qayd::crypto::Sha256(message.data(), message.size());
+    ULONG sigSize = 0;
+    BCryptSignHash(hKey, nullptr, digest.data(), static_cast<ULONG>(digest.size()), nullptr, 0, &sigSize, 0);
+    std::vector<uint8_t> sig(sigSize);
+    bool ok = (BCryptSignHash(hKey, nullptr, digest.data(), static_cast<ULONG>(digest.size()),
+                              sig.data(), sigSize, &sigSize, 0) == 0 && sigSize == 64);
+    sig.resize(sigSize);
+    outSigP1363B64 = qayd::crypto::Base64Encode(sig);
+
+    BCryptDestroyKey(hKey);
+    BCryptCloseAlgorithmProvider(hAlg, 0);
+    return ok;
+}
+
 int main() {
     using namespace qayd::model;
     using namespace qayd::config;
     using namespace qayd::crypto;
+    using namespace qayd::accountability;
 
     // 1. Scoped Keyword Policy Tests
     ShieldConfig cfg;
@@ -67,18 +112,79 @@ int main() {
     assert(loaded.accountability.deviceId == cfg.accountability.deviceId);
 
     // 3. Crypto & Unlock Code Verification
-    std::string plain = "smtp-app-password-123";
+    std::string plain = "partner-secret-token-123";
     std::string enc = DpapiProtectString(plain);
     assert(!enc.empty() && enc != plain);
     assert(DpapiUnprotectString(enc) == plain);
 
-    std::vector<uint8_t> secret = { 1, 2, 3, 4, 5, 6, 7, 8 };
-    std::string c1 = ComputeUnlockCode(secret, "DEV1", "REQ1", "UNLOCK_SETTINGS", 1700000000ULL);
-    std::string c2 = ComputeUnlockCode(secret, "DEV1", "REQ1", "UNLOCK_SETTINGS", 1700000000ULL);
-    std::string c3 = ComputeUnlockCode(secret, "DEV1", "REQ1", "UNINSTALL", 1700000000ULL);
-    assert(c1.size() == 8);
-    assert(ConstantTimeEquals(c1, c2));
-    assert(!ConstantTimeEquals(c1, c3));
+    // 4. Mobile App Accountability Model Round-Trip & Legacy Migration
+    cfg.accountability.mode = "mobile_app";
+    cfg.accountability.ownerAccountEmail = "user@example.com";
+    cfg.accountability.partnerAccountEmail = "partner@example.com";
+    cfg.accountability.partnerLinkId = "11111111-2222-3333-4444-555555555555";
+    cfg.accountability.partnerLinkStatus = "active";
+    cfg.accountability.partnerKeyId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    std::string dumpedMobile = qayd::json::Dump(SerializeConfig(cfg), 2);
+    ShieldConfig loadedMobile;
+    assert(DeserializeConfig(dumpedMobile, loadedMobile));
+    assert(loadedMobile.accountability.mode == "mobile_app");
+    assert(loadedMobile.accountability.partnerLinkStatus == "active");
+    assert(loadedMobile.accountability.partnerAccountEmail == "partner@example.com");
+
+    // 5. Supabase host protection against self-DoS DNS blocking
+    assert(qayd::supabase_cfg::IsProtectedCloudHost("supabase.co"));
+    assert(qayd::supabase_cfg::IsProtectedCloudHost("abcdefg.supabase.co"));
+    assert(!qayd::supabase_cfg::IsProtectedCloudHost("example.com"));
+
+    // 6. ECDSA P-256 Decision Verification (valid, tampered sig, mismatched targetHash, replay!)
+    AccountabilityManager mgr;
+    std::string targetJson = "{\"field\":\"blockTikTok\"}";
+    std::string targetHash = AccountabilityManager::Sha256HexLower(targetJson);
+    std::string reqCode = "A7F3C219";
+    std::string devCode = loadedMobile.accountability.deviceId;
+    uint64_t decidedAt = 1798541234ULL;
+    std::string canonical = AccountabilityManager::BuildCanonicalDecisionPayload(
+        reqCode, devCode, "DISABLE_SETTING", targetHash, "approved", decidedAt);
+
+    std::string pubXYHex, sigB64;
+    assert(GenerateEcdsaP256KeypairAndSign(canonical, pubXYHex, sigB64));
+    assert(pubXYHex.size() == 128);
+    loadedMobile.accountability.partnerSignPubKeyHex = pubXYHex;
+
+    PendingChallenge ch;
+    ch.requestId = reqCode;
+    ch.action = "DISABLE_SETTING";
+    ch.detail = "تعطيل TikTok";
+    ch.targetJson = targetJson;
+    ch.targetSha256 = targetHash;
+    ch.mode = "mobile_app";
+    mgr.RegisterMobileChallenge(ch, true);
+
+    // Tampered target hash must be REJECTED
+    RemoteDecision badHashDec{ "uuid1", reqCode, "DISABLE_SETTING", std::string(64, '0'), "approved", sigB64, "k1", decidedAt };
+    PendingChallenge outCh;
+    std::string err;
+    assert(!mgr.ConsumeRemoteDecision(loadedMobile.accountability, badHashDec, outCh, err, true));
+
+    // Tampered signature must be REJECTED
+    std::string badSig = sigB64;
+    badSig[0] = (badSig[0] == 'A') ? 'B' : 'A';
+    RemoteDecision badSigDec{ "uuid1", reqCode, "DISABLE_SETTING", targetHash, "approved", badSig, "k1", decidedAt };
+    assert(!mgr.ConsumeRemoteDecision(loadedMobile.accountability, badSigDec, outCh, err, true));
+
+    // Valid decision succeeds ONCE (even if decided long ago — permanent approval until consumed!)
+    RemoteDecision okDec{ "uuid1", reqCode, "DISABLE_SETTING", targetHash, "approved", sigB64, "k1", 1000ULL };
+    std::string oldCanonical = AccountabilityManager::BuildCanonicalDecisionPayload(
+        reqCode, devCode, "DISABLE_SETTING", targetHash, "approved", 1000ULL);
+    std::string oldPub, oldSig;
+    assert(GenerateEcdsaP256KeypairAndSign(oldCanonical, oldPub, oldSig));
+    loadedMobile.accountability.partnerSignPubKeyHex = oldPub;
+    okDec.signatureP1363B64 = oldSig;
+    assert(mgr.ConsumeRemoteDecision(loadedMobile.accountability, okDec, outCh, err, true));
+    assert(outCh.requestId == reqCode);
+
+    // Replay of the SAME approved decision MUST fail!
+    assert(!mgr.ConsumeRemoteDecision(loadedMobile.accountability, okDec, outCh, err, true));
 
     std::cout << "ALL CORE TESTS PASSED!\n";
     return 0;

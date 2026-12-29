@@ -11,11 +11,13 @@
 #include "../common/config_model.hpp"
 #include "../common/config_serializer.hpp"
 #include "../common/json_lite.hpp"
+#include "../common/supabase_config.hpp"
 #include "../common/win_crypto.hpp"
 #include "accountability.hpp"
 #include "blocklist_updater.hpp"
 #include "event_log.hpp"
-#include "smtp_mailer.hpp"
+#include "partner_sync.hpp"
+#include "supabase_client.hpp"
 #include "update_manager.hpp"
 
 #include <atomic>
@@ -85,12 +87,10 @@ private:
     BlocklistReloader reloadBlocklist_;
     EventNotifier onEvent_;
     updater::UpdateManager* updaterMgr_ = nullptr;
+    partner_sync::PartnerSyncManager* partnerSync_ = nullptr;
     DiagnosticsGetter getDiagnostics_;
     std::atomic<bool> running_{ false };
     std::thread worker_;
-    std::mutex verifiedMu_;
-    std::string lastVerifiedPartnerEmail_;
-    std::string lastVerifiedSmtpUser_;
     std::mutex blockedNewMu_;
     std::mutex extGraceMu_;
     std::atomic<uint64_t> extReinstallUntilEpoch_{ 0 };
@@ -155,8 +155,42 @@ public:
         modeSwitchUnlockUntilEpoch_ = 0;
     }
 
+    void SetPartnerSync(partner_sync::PartnerSyncManager* ps) { partnerSync_ = ps; }
+
     static bool IsValidSelectableAccountabilityMode(const std::string& m) {
-        return m == "email" || m == "partner_pin" || m == "time_delay";
+        return m == "mobile_app" || m == "partner_pin" || m == "time_delay";
+    }
+
+    // Reused by PartnerSyncManager when a valid ECDSA P-256 signed "approved" decision arrives!
+    bool ExecuteApprovedRemoteChallenge(const accountability::PendingChallenge& ch, std::string& outErr) {
+        auto cfg = getCfg_();
+        json::Value payload;
+        if (!ch.targetJson.empty()) json::Parse(ch.targetJson, payload);
+
+        if (ch.action == "SWITCH_ACCOUNTABILITY_MODE") {
+            std::string targetMode = payload.Get("targetMode").AsString();
+            if (!IsValidSelectableAccountabilityMode(targetMode)) {
+                outErr = "طريقة أمان غير صالحة.";
+                return false;
+            }
+            uint64_t nowEp = accountability::AccountabilityManager::NowEpochSec();
+            std::lock_guard lk(modeSwitchMu_);
+            unlockedTargetMode_ = targetMode;
+            modeSwitchUnlockUntilEpoch_ = nowEp + 600ULL;
+            return true;
+        }
+
+        bool isUninstall = false;
+        if (!ApplyScopedLoosenMutation(cfg, ch.action, payload, isUninstall, outErr)) {
+            return false;
+        }
+        if (!isUninstall) {
+            if (ch.action == "CHANGE_ACCOUNTABILITY" || ch.action == "UNLINK_PARTNER") {
+                ClearModeSwitchUnlock();
+            }
+            updateCfg_(cfg, true);
+        }
+        return true;
     }
 
     std::string GetExtReinstallTargetBrowser() {
@@ -185,8 +219,8 @@ private:
 
     static json::Value MaskConfigForUi(const model::ShieldConfig& cfg) {
         model::ShieldConfig masked = cfg;
-        if (!masked.accountability.smtpPasswordEncB64.empty()) {
-            masked.accountability.smtpPasswordEncB64 = "__SET__";
+        if (!masked.accountability.deviceTokenEncB64.empty()) {
+            masked.accountability.deviceTokenEncB64 = "__LOCKED__";
         }
         if (!masked.accountability.partnerSecretEncB64.empty()) {
             masked.accountability.partnerSecretEncB64 = "__LOCKED__";
@@ -214,8 +248,12 @@ private:
         if (curCfg.accountability.mode == "partner_pin") {
             return !curCfg.accountability.partnerPinHashHex.empty();
         }
-        // Only lock on Email mode AFTER at least one delivery test actually succeeded!
-        return !curCfg.accountability.partnerEmail.empty() && curCfg.accountability.emailVerified;
+        if (curCfg.accountability.mode == "mobile_app") {
+            return curCfg.accountability.partnerLinkStatus == "active" &&
+                   !curCfg.accountability.partnerLinkId.empty() &&
+                   curCfg.accountability.partnerSignPubKeyHex.size() == 128;
+        }
+        return false;
     }
 
     static bool IsOnlyTighteningChange(const model::ShieldConfig& oldCfg, const model::ShieldConfig& newCfg) {
@@ -254,7 +292,8 @@ private:
         if (newCfg.domainExceptions.size() > oldCfg.domainExceptions.size()) return false;
         if (newCfg.appExceptions.size() > oldCfg.appExceptions.size()) return false;
         if (oldCfg.accountability.mode != newCfg.accountability.mode ||
-            oldCfg.accountability.partnerEmail != newCfg.accountability.partnerEmail ||
+            oldCfg.accountability.partnerAccountEmail != newCfg.accountability.partnerAccountEmail ||
+            oldCfg.accountability.partnerLinkId != newCfg.accountability.partnerLinkId ||
             oldCfg.accountability.timeDelayMinutes != newCfg.accountability.timeDelayMinutes) {
             return false;
         }
@@ -320,8 +359,12 @@ private:
             return true;
         }
         if (op == "ADD_DOMAIN") {
-            std::string v = payload.Get("value").AsString();
+            std::string v = model::NormalizeHost(payload.Get("value").AsString());
             if (v.empty()) { outErr = "Empty domain"; return false; }
+            if (supabase_cfg::IsProtectedCloudHost(v)) {
+                outErr = "لا يمكن حظر نطاق خدمة موافقات قَيد.";
+                return false;
+            }
             if (std::find(cfg.blockedDomains.begin(), cfg.blockedDomains.end(), v) == cfg.blockedDomains.end()) {
                 cfg.blockedDomains.push_back(v);
             }
@@ -502,36 +545,27 @@ private:
             cfg.focusSchedules.erase(cfg.focusSchedules.begin() + idx);
             return true;
         }
+        if (actionType == "UNLINK_PARTNER") {
+            if (partnerSync_) partnerSync_->UnlinkRemoteAsync();
+            cfg.accountability.partnerLinkId.clear();
+            cfg.accountability.partnerLinkStatus = "none";
+            cfg.accountability.partnerAccountEmail.clear();
+            cfg.accountability.partnerName.clear();
+            cfg.accountability.partnerSignPubKeyHex.clear();
+            cfg.accountability.partnerKeyId.clear();
+            cfg.accountability.recoveryCodeSaltHex.clear();
+            cfg.accountability.recoveryCodeHashHex.clear();
+            return true;
+        }
         if (actionType == "CHANGE_ACCOUNTABILITY") {
             std::string newMode = payload.Get("mode").AsString(cfg.accountability.mode);
+            if (!IsValidSelectableAccountabilityMode(newMode)) {
+                outErr = "طريقة أمان غير صالحة.";
+                return false;
+            }
             cfg.accountability.mode = newMode;
             if (payload.Get("partnerName").IsString()) cfg.accountability.partnerName = payload.Get("partnerName").AsString();
             if (payload.Get("timeDelayMinutes").IsInt()) cfg.accountability.timeDelayMinutes = static_cast<int>(payload.Get("timeDelayMinutes").AsInt(1440));
-            if (newMode == "email" || newMode == "email_and_delay") {
-                std::string pEmail = payload.Get("partnerEmail").AsString();
-                std::string sUser = payload.Get("smtpUsername").AsString();
-                std::string sHost = payload.Get("smtpHost").AsString("smtp.gmail.com");
-                int sPort = static_cast<int>(payload.Get("smtpPort").AsInt(587));
-                std::string sPass = payload.Get("smtpPasswordPlain").AsString();
-                bool same = (pEmail == cfg.accountability.partnerEmail &&
-                             sUser == cfg.accountability.smtpUsername &&
-                             sHost == cfg.accountability.smtpHost &&
-                             sPort == cfg.accountability.smtpPort &&
-                             sPass.empty());
-                if (!pEmail.empty()) cfg.accountability.partnerEmail = pEmail;
-                if (!sUser.empty()) cfg.accountability.smtpUsername = sUser;
-                cfg.accountability.smtpHost = sHost;
-                cfg.accountability.smtpPort = static_cast<uint16_t>(sPort);
-                if (!sPass.empty()) cfg.accountability.smtpPasswordEncB64 = crypto::DpapiProtectString(sPass);
-                if (!same) cfg.accountability.emailVerified = false;
-                if (!cfg.accountability.partnerEmail.empty()) {
-                    std::lock_guard lk(verifiedMu_);
-                    if (NormalizeEmail(lastVerifiedPartnerEmail_) == NormalizeEmail(cfg.accountability.partnerEmail) &&
-                        NormalizeEmail(lastVerifiedSmtpUser_) == NormalizeEmail(cfg.accountability.smtpUsername)) {
-                        cfg.accountability.emailVerified = true;
-                    }
-                }
-            }
             std::string newPin = payload.Get("partnerPinPlain").AsString();
             if (!newPin.empty()) {
                 std::string saltHex = crypto::ToHex(crypto::RandomBytes(16));
@@ -670,41 +704,149 @@ private:
             return json::Dump(json::Value(std::move(resp)), 0);
         }
 
-        // Generates a single-use offline Recovery Code and emails it ONLY to the partner
-        if (cmd == "SEND_RECOVERY_CODE") {
+        // Generates a single-use offline Recovery Code and uploads it encrypted to the partner's Qayd Mobile App ONLY
+        if (cmd == "REGENERATE_RECOVERY_CODE") {
             auto cfg = getCfg_();
-            if (!cfg.accountability.emailVerified || cfg.accountability.partnerEmail.empty()) {
-                return "{\"ok\":false,\"error\":\"يجب ربط وتوثيق البريد الإلكتروني للشريك أولاً لإرسال رمز الطوارئ.\"}";
+            if (cfg.accountability.partnerLinkStatus != "active" || !partnerSync_) {
+                return "{\"ok\":false,\"error\":\"يجب قبول شريك الأمان للربط في تطبيق قَيد أولاً.\"}";
             }
             model::AccountabilityConfig tempAcc = cfg.accountability;
             std::string formatted = accountability::AccountabilityManager::AssignNewRecoveryCode(tempAcc);
-
-            smtp::EmailRequest mail;
-            mail.smtpHost = cfg.accountability.smtpHost;
-            mail.smtpPort = cfg.accountability.smtpPort;
-            mail.username = cfg.accountability.smtpUsername;
-            mail.password = crypto::DpapiUnprotectString(cfg.accountability.smtpPasswordEncB64);
-            mail.useTls = cfg.accountability.smtpUseTls;
-            mail.fromEmail = cfg.accountability.smtpUsername;
-            mail.toEmail = cfg.accountability.partnerEmail;
-            mail.subjectUtf8 = "قَيد (Qayd) — رمز طوارئ سري للاستخدام لمرة واحدة";
-            mail.bodyUtf8 =
-                "السلام عليكم،\n\n"
-                "هذا هو رمز الطوارئ السري الخاص ببرنامج قَيد (Qayd) للجهاز (" + cfg.accountability.deviceId + ").\n"
-                "يُستخدم لمرة واحدة فقط في حال تعطل البريد الإلكتروني أو انقطاع الإنترنت (أو مشكلة Family Link):\n\n"
-                + formatted + "\n\n"
-                "احتفظ به لديك فقط ولا تشاركه مع صاحب الجهاز إلا عند الحاجة الضرورية.\n";
-
-            auto sendRes = smtp::SendEmail(mail);
+            std::string err;
+            bool ok = partnerSync_->UploadRecoveryCode(cfg, formatted, err);
             SecureZeroMemory(formatted.data(), formatted.size());
-            if (!sendRes.success) {
+            if (!ok) {
                 json::Object resp;
                 resp["ok"] = false;
-                resp["error"] = "تعذّر إرسال رمز الطوارئ: " + sendRes.error;
+                resp["error"] = err;
                 return json::Dump(json::Value(std::move(resp)), 0);
             }
             cfg.accountability.recoveryCodeSaltHex = tempAcc.recoveryCodeSaltHex;
             cfg.accountability.recoveryCodeHashHex = tempAcc.recoveryCodeHashHex;
+            updateCfg_(cfg, true);
+            json::Object resp;
+            resp["ok"] = true;
+            resp["config"] = MaskConfigForUi(cfg);
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "POLL_DECISION_EVENTS") {
+            json::Object resp;
+            resp["ok"] = true;
+            resp["events"] = json::Value(acc_.DrainDecisionEvents());
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "CHECK_PARTNER_SYNC") {
+            if (partnerSync_) partnerSync_->PerformSyncOnce();
+            json::Object resp;
+            resp["ok"] = true;
+            resp["online"] = partnerSync_ ? partnerSync_->IsOnline() : false;
+            resp["config"] = MaskConfigForUi(getCfg_());
+            resp["pending"] = json::Value(acc_.GetPendingList());
+            resp["events"] = json::Value(acc_.DrainDecisionEvents());
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "AUTH_SIGNUP" || cmd == "AUTH_LOGIN") {
+            auto cfg = getCfg_();
+            if (!partnerSync_) return "{\"ok\":false,\"error\":\"خدمة المزامنة غير متاحة.\"}";
+            std::string email = NormalizeEmail(req.Get("email").AsString());
+            std::string password = req.Get("password").AsString();
+            std::string displayName = req.Get("displayName").AsString();
+            if (email.find('@') == std::string::npos || password.size() < 6) {
+                SecureZeroMemory(password.data(), password.size());
+                return "{\"ok\":false,\"error\":\"أدخل بريداً صحيحاً وكلمة مرور من 6 خانات على الأقل.\"}";
+            }
+            if (IsStrictAccountabilityConfigured(cfg) && cfg.accountability.mode == "mobile_app" &&
+                !IsModeSwitchUnlockedFor("mobile_app")) {
+                SecureZeroMemory(password.data(), password.size());
+                return "{\"ok\":false,\"error\":\"لا يمكن تغيير الحساب أثناء تفعيل قفل شريك الأمان.\"}";
+            }
+            auto authRes = (cmd == "AUTH_SIGNUP")
+                               ? cloud::AuthSignUp(email, password, displayName)
+                               : cloud::AuthSignIn(email, password);
+            SecureZeroMemory(password.data(), password.size());
+            if (!authRes.ok) {
+                json::Object resp;
+                resp["ok"] = false;
+                resp["error"] = authRes.error;
+                return json::Dump(json::Value(std::move(resp)), 0);
+            }
+            if (authRes.emailConfirmationRequired) {
+                json::Object resp;
+                resp["ok"] = true;
+                resp["emailConfirmationRequired"] = true;
+                resp["message"] = "تم إنشاء الحساب — أكّد بريدك الإلكتروني من الرسالة الواردة ثم سجّل الدخول.";
+                return json::Dump(json::Value(std::move(resp)), 0);
+            }
+            std::string regErr;
+            bool regOk = partnerSync_->RegisterDeviceWithAuth(authRes.accessToken, authRes.email, cfg, regErr);
+            SecureZeroMemory(authRes.accessToken.data(), authRes.accessToken.size());
+            if (!regOk) {
+                json::Object resp;
+                resp["ok"] = false;
+                resp["error"] = regErr;
+                return json::Dump(json::Value(std::move(resp)), 0);
+            }
+            updateCfg_(cfg, true);
+            partnerSync_->WakeNow();
+            json::Object resp;
+            resp["ok"] = true;
+            resp["config"] = MaskConfigForUi(cfg);
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "AUTH_LOGOUT") {
+            auto cfg = getCfg_();
+            if (IsStrictAccountabilityConfigured(cfg) && cfg.accountability.mode == "mobile_app") {
+                return "{\"ok\":false,\"error\":\"لا يمكن تسجيل الخروج أثناء قفل شريك الأمان — اطلب فك الارتباط أولاً أو استخدم رمز الطوارئ.\"}";
+            }
+            cfg.accountability.ownerAccountEmail.clear();
+            cfg.accountability.deviceTokenEncB64.clear();
+            cfg.accountability.supabaseDeviceUuid.clear();
+            cfg.accountability.partnerLinkId.clear();
+            cfg.accountability.partnerLinkStatus = "none";
+            cfg.accountability.partnerAccountEmail.clear();
+            cfg.accountability.partnerSignPubKeyHex.clear();
+            cfg.accountability.partnerKeyId.clear();
+            updateCfg_(cfg, true);
+            json::Object resp;
+            resp["ok"] = true;
+            resp["config"] = MaskConfigForUi(cfg);
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "SEND_PARTNER_INVITE") {
+            auto cfg = getCfg_();
+            if (!partnerSync_) return "{\"ok\":false,\"error\":\"خدمة المزامنة غير متاحة.\"}";
+            bool lockedOther = IsStrictAccountabilityConfigured(cfg) && !IsModeSwitchUnlockedFor("mobile_app");
+            if (lockedOther) {
+                return "{\"ok\":false,\"error\":\"القفل مفعّل حالياً — اطلب فك الارتباط أو التبديل من شريك الأمان الحالي أولاً.\"}";
+            }
+            std::string pEmail = NormalizeEmail(req.Get("partnerEmail").AsString());
+            std::string pName = req.Get("partnerName").AsString();
+            std::string err;
+            if (!partnerSync_->SendPartnerInvite(pEmail, pName, cfg, err)) {
+                json::Object resp;
+                resp["ok"] = false;
+                resp["error"] = err;
+                return json::Dump(json::Value(std::move(resp)), 0);
+            }
+            updateCfg_(cfg, true);
+            json::Object resp;
+            resp["ok"] = true;
+            resp["config"] = MaskConfigForUi(cfg);
+            return json::Dump(json::Value(std::move(resp)), 0);
+        }
+
+        if (cmd == "CANCEL_PARTNER_INVITE") {
+            auto cfg = getCfg_();
+            if (cfg.accountability.partnerLinkStatus == "active") {
+                return "{\"ok\":false,\"error\":\"الشريك نشط ومقفل بالفعل — استخدم طلب فك الارتباط.\"}";
+            }
+            std::string err;
+            if (partnerSync_) partnerSync_->CancelPendingInvite(cfg, err);
             updateCfg_(cfg, true);
             json::Object resp;
             resp["ok"] = true;
@@ -725,17 +867,25 @@ private:
                 return json::Dump(json::Value(std::move(resp)), 0);
             }
             if (target == "UNINSTALL") {
+                cfg.accountability.pendingRecoveryConsumedAlert = true;
                 updateCfg_(cfg, true);
+                if (partnerSync_) partnerSync_->WakeNow();
                 bool ok = prepareUninstall_();
                 return ok ? "{\"ok\":true,\"uninstallAuthorized\":true}" : "{\"ok\":false,\"error\":\"Uninstall prep failed\"}";
             }
-            // RESET_ACCOUNTABILITY: unlocks accountability so user can reconfigure email/PIN cleanly
-            cfg.accountability.emailVerified = false;
+            // RESET_ACCOUNTABILITY: unlocks accountability & queues critical alert for partner on reconnect
+            cfg.accountability.pendingRecoveryConsumedAlert = (cfg.accountability.partnerLinkStatus == "active");
+            cfg.accountability.partnerLinkStatus = "none";
+            cfg.accountability.partnerLinkId.clear();
+            cfg.accountability.partnerAccountEmail.clear();
+            cfg.accountability.partnerSignPubKeyHex.clear();
+            cfg.accountability.partnerKeyId.clear();
             cfg.accountability.partnerPinHashHex.clear();
             cfg.accountability.partnerPinSaltHex.clear();
-            cfg.accountability.mode = "email";
+            cfg.accountability.mode = "mobile_app";
             ClearModeSwitchUnlock();
             updateCfg_(cfg, true);
+            if (partnerSync_) partnerSync_->WakeNow();
             json::Object resp;
             resp["ok"] = true;
             resp["resetDone"] = true;
@@ -922,7 +1072,10 @@ private:
 
         if (cmd == "CANCEL_ACTION") {
             std::string reqId = req.Get("requestId").AsString();
-            acc_.CancelChallenge(reqId);
+            std::string mode;
+            if (acc_.CancelChallenge(reqId, &mode) && mode == "mobile_app" && partnerSync_) {
+                partnerSync_->CancelRemoteRequestAsync(reqId);
+            }
             return "{\"ok\":true}";
         }
 
@@ -970,50 +1123,22 @@ private:
                 }
             }
 
-            // Allow updating sender email (smtpUsername) and/or App Password when the partner
-            // email itself is IDENTICAL and TEST_EMAIL just succeeded to that exact partner!
-            // Eliminates Family Link / revoked App Password deadlocks WITHOUT weakening partner control.
-            bool isVerifiedSamePartnerSenderRotation = false;
             bool isAuthorizedModeSwitch = false;
-            std::string oldSenderEmail;
             if (actionType == "CHANGE_ACCOUNTABILITY") {
                 std::string newMode = payload.Get("mode").AsString();
                 if (IsValidSelectableAccountabilityMode(newMode) && IsModeSwitchUnlockedFor(newMode)) {
                     isAuthorizedModeSwitch = true;
                 }
-                std::string pEmail = NormalizeEmail(payload.Get("partnerEmail").AsString());
-                std::string curPartner = NormalizeEmail(cfg.accountability.partnerEmail);
-                std::string sUser = NormalizeEmail(payload.Get("smtpUsername").AsString());
-                std::string newPass = payload.Get("smtpPasswordPlain").AsString();
-                if (!isAuthorizedModeSwitch &&
-                    (newMode == "email" || newMode == "email_and_delay") &&
-                    newMode == cfg.accountability.mode &&
-                    !curPartner.empty() && pEmail == curPartner &&
-                    !sUser.empty() && !newPass.empty()) {
-                    std::lock_guard lk(verifiedMu_);
-                    if (NormalizeEmail(lastVerifiedPartnerEmail_) == pEmail &&
-                        NormalizeEmail(lastVerifiedSmtpUser_) == sUser) {
-                        isVerifiedSamePartnerSenderRotation = true;
-                        oldSenderEmail = cfg.accountability.smtpUsername;
-                    }
-                }
             }
 
-            if (!IsStrictAccountabilityConfigured(cfg) || isVerifiedSamePartnerSenderRotation || isAuthorizedModeSwitch) {
+            if (!IsStrictAccountabilityConfigured(cfg) || isAuthorizedModeSwitch) {
                 if (isAuthorizedModeSwitch) {
                     std::string newMode = payload.Get("mode").AsString();
                     if (newMode == "partner_pin" && payload.Get("partnerPinPlain").AsString().size() < 4) {
                         return "{\"ok\":false,\"error\":\"اختر رمز شريك من 4 خانات على الأقل.\"}";
                     }
-                    if (newMode == "email") {
-                        std::string pEmail = NormalizeEmail(payload.Get("partnerEmail").AsString());
-                        std::string sUser = NormalizeEmail(payload.Get("smtpUsername").AsString());
-                        std::lock_guard lk(verifiedMu_);
-                        if (pEmail.empty() || sUser.empty() ||
-                            NormalizeEmail(lastVerifiedPartnerEmail_) != pEmail ||
-                            NormalizeEmail(lastVerifiedSmtpUser_) != sUser) {
-                            return "{\"ok\":false,\"error\":\"اضغط «إرسال رسالة تجربة» أولاً وتأكد من نجاحها قبل حفظ وتفعيل طريقة البريد.\"}";
-                        }
+                    if (newMode == "mobile_app" && cfg.accountability.partnerLinkStatus != "active") {
+                        return "{\"ok\":false,\"error\":\"أرسل دعوة الربط وانتظر قبول شريك الأمان داخل تطبيق قَيد أولاً قبل حفظ الطريقة.\"}";
                     }
                 }
                 bool isUninstall = false;
@@ -1028,43 +1153,7 @@ private:
                     if (isAuthorizedModeSwitch) {
                         ClearModeSwitchUnlock();
                     }
-                    // Auto-issue a one-time offline recovery code to partner when email becomes verified and none exists yet!
-                    std::string issuedRecovery;
-                    if (actionType == "CHANGE_ACCOUNTABILITY" &&
-                        cfg.accountability.emailVerified &&
-                        !cfg.accountability.partnerEmail.empty() &&
-                        cfg.accountability.recoveryCodeHashHex.empty()) {
-                        issuedRecovery = accountability::AccountabilityManager::AssignNewRecoveryCode(cfg.accountability);
-                    }
                     updateCfg_(cfg, true);
-
-                    if (isVerifiedSamePartnerSenderRotation || !issuedRecovery.empty()) {
-                        auto notifyCfg = cfg;
-                        std::string oldS = oldSenderEmail;
-                        std::thread([notifyCfg, oldS, issuedRecovery]() mutable {
-                            smtp::EmailRequest mail;
-                            mail.smtpHost = notifyCfg.accountability.smtpHost;
-                            mail.smtpPort = notifyCfg.accountability.smtpPort;
-                            mail.username = notifyCfg.accountability.smtpUsername;
-                            mail.password = crypto::DpapiUnprotectString(notifyCfg.accountability.smtpPasswordEncB64);
-                            mail.useTls = notifyCfg.accountability.smtpUseTls;
-                            mail.fromEmail = notifyCfg.accountability.smtpUsername;
-                            mail.toEmail = notifyCfg.accountability.partnerEmail;
-                            mail.subjectUtf8 = "قَيد (Qayd) — تحديث بريد الإرسال ورمز الطوارئ";
-                            mail.bodyUtf8 = "السلام عليكم،\n\n";
-                            if (!oldS.empty() && NormalizeEmail(oldS) != NormalizeEmail(notifyCfg.accountability.smtpUsername)) {
-                                mail.bodyUtf8 += "تم تحديث بريد الإرسال الخاص ببرنامج قَيد إلى: " +
-                                                 notifyCfg.accountability.smtpUsername +
-                                                 "\n(بريد شريك الأمان المستلِم لم يتغير).\n\n";
-                            }
-                            if (!issuedRecovery.empty()) {
-                                mail.bodyUtf8 += "رمز الطوارئ السري لمرة واحدة (احفظه لديك فقط لحالات تعطل البريد أو الإنترنت):\n" +
-                                                 issuedRecovery + "\n\n";
-                                SecureZeroMemory(issuedRecovery.data(), issuedRecovery.size());
-                            }
-                            smtp::SendEmail(mail);
-                        }).detach();
-                    }
                 }
                 json::Object resp;
                 resp["ok"] = true;
@@ -1075,10 +1164,50 @@ private:
             }
 
             std::string targetJson = payload.IsNull() ? "{}" : json::Dump(payload, 0);
+            if (cfg.accountability.mode == "mobile_app") {
+                if (!partnerSync_) {
+                    return "{\"ok\":false,\"error\":\"خدمة مزامنة تطبيق قَيد غير جاهزة.\"}";
+                }
+                std::string reqId = accountability::AccountabilityManager::GenerateRequestId();
+                std::string targetHash = accountability::AccountabilityManager::Sha256HexLower(targetJson);
+                std::string remoteUuid, subErr;
+                if (!partnerSync_->SubmitApprovalRequest(cfg, reqId, actionType, label, targetHash, remoteUuid, subErr)) {
+                    json::Object resp;
+                    resp["ok"] = false;
+                    resp["message"] = subErr;
+                    resp["error"] = subErr;
+                    return json::Dump(json::Value(std::move(resp)), 0);
+                }
+                accountability::PendingChallenge ch;
+                ch.requestId = reqId;
+                ch.remoteRequestUuid = remoteUuid;
+                ch.action = actionType;
+                ch.detail = label;
+                ch.targetJson = targetJson;
+                ch.targetSha256 = targetHash;
+                ch.mode = "mobile_app";
+                ch.createdEpoch = accountability::AccountabilityManager::NowEpochSec();
+                ch.expiryEpoch = ch.createdEpoch + 86400ULL;
+                ch.readyAfterTickMs = accountability::AccountabilityManager::NowTickMs();
+                ch.readyAtEpoch = ch.createdEpoch;
+                acc_.RegisterMobileChallenge(ch);
+
+                json::Object resp;
+                resp["ok"] = true;
+                resp["appliedImmediately"] = false;
+                resp["mode"] = "mobile_app";
+                resp["requestId"] = reqId;
+                resp["delaySeconds"] = 0;
+                resp["message"] = "تم إرسال الطلب إلى تطبيق قَيد على جوال شريك الأمان — بانتظار قراره (سماح / رفض).";
+                resp["label"] = label;
+                return json::Dump(json::Value(std::move(resp)), 0);
+            }
+
             auto res = acc_.CreateChallenge(cfg, actionType, label, targetJson);
             json::Object resp;
             resp["ok"] = res.ok;
             resp["appliedImmediately"] = false;
+            resp["mode"] = cfg.accountability.mode;
             resp["requestId"] = res.requestId;
             resp["delaySeconds"] = static_cast<int64_t>(res.readyDelaySeconds);
             resp["message"] = res.message;
@@ -1148,49 +1277,6 @@ private:
             return json::Dump(json::Value(std::move(resp)), 0);
         }
 
-        if (cmd == "TEST_EMAIL") {
-            auto cfg = getCfg_();
-            std::string host = req.Get("smtpHost").AsString(cfg.accountability.smtpHost);
-            uint16_t port = static_cast<uint16_t>(req.Get("smtpPort").AsInt(cfg.accountability.smtpPort));
-            std::string user = req.Get("smtpUsername").AsString(cfg.accountability.smtpUsername);
-            std::string pass = req.Get("smtpPasswordPlain").AsString();
-            if (pass.empty() && !cfg.accountability.smtpPasswordEncB64.empty()) {
-                pass = crypto::DpapiUnprotectString(cfg.accountability.smtpPasswordEncB64);
-            }
-            std::string partner = req.Get("partnerEmail").AsString(cfg.accountability.partnerEmail);
-            bool useTls = req.Get("smtpUseTls").IsBool() ? req.Get("smtpUseTls").AsBool(true) : cfg.accountability.smtpUseTls;
-
-            smtp::EmailRequest mail;
-            mail.smtpHost = host;
-            mail.smtpPort = port;
-            mail.username = user;
-            mail.password = pass;
-            mail.useTls = useTls;
-            mail.fromEmail = user;
-            mail.toEmail = partner;
-            mail.subjectUtf8 = "Qayd (قَيد) — رسالة اختبار ربط البريد الإلكتروني";
-            mail.bodyUtf8 = "تم اختبار إعدادات البريد الإلكتروني لشريك المساءلة بنجاح.\nمعرّف الجهاز: " + cfg.accountability.deviceId;
-
-            auto sendRes = smtp::SendEmail(mail);
-            if (sendRes.success) {
-                {
-                    std::lock_guard lk(verifiedMu_);
-                    lastVerifiedPartnerEmail_ = partner;
-                    lastVerifiedSmtpUser_ = user;
-                }
-                if (cfg.accountability.partnerEmail == partner &&
-                    cfg.accountability.smtpUsername == user &&
-                    !cfg.accountability.emailVerified) {
-                    cfg.accountability.emailVerified = true;
-                    updateCfg_(cfg, true);
-                }
-            }
-            json::Object resp;
-            resp["ok"] = sendRes.success;
-            resp["error"] = sendRes.error;
-            return json::Dump(json::Value(std::move(resp)), 0);
-        }
-
         if (cmd == "UPDATE_CONFIG") {
             auto curCfg = getCfg_();
             const auto& cfgObj = req.Get("config");
@@ -1204,41 +1290,26 @@ private:
                 return "{\"ok\":false,\"error\":\"Failed to parse new config\"}";
             }
 
-            // Preserve protected DPAPI secrets & Partner PIN hash unless explicitly replaced
+            // Preserve protected DPAPI secrets, Partner Link crypto state, & PIN/Recovery hashes
             newCfg.accountability.deviceId = curCfg.accountability.deviceId;
             newCfg.accountability.partnerSecretEncB64 = curCfg.accountability.partnerSecretEncB64;
+            newCfg.accountability.deviceTokenEncB64 = curCfg.accountability.deviceTokenEncB64;
+            newCfg.accountability.supabaseDeviceUuid = curCfg.accountability.supabaseDeviceUuid;
+            newCfg.accountability.ownerAccountEmail = curCfg.accountability.ownerAccountEmail;
+            newCfg.accountability.partnerAccountEmail = curCfg.accountability.partnerAccountEmail;
+            newCfg.accountability.partnerLinkId = curCfg.accountability.partnerLinkId;
+            newCfg.accountability.partnerLinkStatus = curCfg.accountability.partnerLinkStatus;
+            newCfg.accountability.partnerSignPubKeyHex = curCfg.accountability.partnerSignPubKeyHex;
+            newCfg.accountability.partnerKeyId = curCfg.accountability.partnerKeyId;
+            newCfg.accountability.pendingRecoveryConsumedAlert = curCfg.accountability.pendingRecoveryConsumedAlert;
             newCfg.accountability.partnerPinSaltHex = curCfg.accountability.partnerPinSaltHex;
             newCfg.accountability.partnerPinHashHex = curCfg.accountability.partnerPinHashHex;
-
-            std::string newSmtpPassPlain = req.Get("smtpPasswordPlain").AsString();
-            if (!newSmtpPassPlain.empty()) {
-                newCfg.accountability.smtpPasswordEncB64 = crypto::DpapiProtectString(newSmtpPassPlain);
-            } else {
-                newCfg.accountability.smtpPasswordEncB64 = curCfg.accountability.smtpPasswordEncB64;
-            }
+            newCfg.accountability.recoveryCodeSaltHex = curCfg.accountability.recoveryCodeSaltHex;
+            newCfg.accountability.recoveryCodeHashHex = curCfg.accountability.recoveryCodeHashHex;
 
             std::string newPinPlain = req.Get("partnerPinPlain").AsString();
             bool changingPin = !newPinPlain.empty();
 
-            // Determine emailVerified: preserve if email details unchanged, or mark true if recently verified by TEST_EMAIL
-            bool sameEmailEndpoint =
-                (curCfg.accountability.partnerEmail == newCfg.accountability.partnerEmail &&
-                 curCfg.accountability.smtpUsername == newCfg.accountability.smtpUsername &&
-                 curCfg.accountability.smtpHost == newCfg.accountability.smtpHost &&
-                 curCfg.accountability.smtpPort == newCfg.accountability.smtpPort &&
-                 newSmtpPassPlain.empty());
-            bool matchedRecentTest = false;
-            {
-                std::lock_guard lk(verifiedMu_);
-                matchedRecentTest = (!lastVerifiedPartnerEmail_.empty() &&
-                                     lastVerifiedPartnerEmail_ == newCfg.accountability.partnerEmail &&
-                                     lastVerifiedSmtpUser_ == newCfg.accountability.smtpUsername);
-            }
-            newCfg.accountability.emailVerified = sameEmailEndpoint
-                                                      ? (curCfg.accountability.emailVerified || matchedRecentTest)
-                                                      : matchedRecentTest;
-
-            // Enforce Accountability verification if relaxing protection, changing exceptions, or rotating PIN
             bool strictConfigured = IsStrictAccountabilityConfigured(curCfg);
             if (strictConfigured && (changingPin || !IsOnlyTighteningChange(curCfg, newCfg))) {
                 if (!acc_.ValidateSession(token, "UNLOCK_SETTINGS")) {

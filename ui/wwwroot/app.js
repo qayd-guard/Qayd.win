@@ -16,7 +16,7 @@
 
   const state = {
     online: false,
-    selectedPartnerMode: "email",
+    selectedPartnerMode: "mobile_app",
     selectedDelayMins: 1440,
     onbIndex: 0,
     pendingList: [],
@@ -37,7 +37,10 @@
       blockedCount: 0,
       adultDomainCount: 0,
       partnerPinSet: false,
-      partnerEmailSet: false
+      partnerLinkStatus: "none",
+      partnerAccountSet: false,
+      partnerSyncOnline: false,
+      supabaseConfigured: false
     },
     cfg: {
       protectionEnabled: true,
@@ -75,14 +78,13 @@
       appExceptions: [],
       focusSchedules: [],
       accountability: {
-        mode: "email",
+        mode: "mobile_app",
         partnerName: "",
-        partnerEmail: "",
-        smtpHost: "smtp.gmail.com",
-        smtpPort: 587,
-        smtpUsername: "",
-        smtpUseTls: true,
-        emailVerified: false,
+        ownerAccountEmail: "",
+        partnerAccountEmail: "",
+        partnerLinkId: "",
+        partnerLinkStatus: "none",
+        partnerKeyId: "",
         timeDelayMinutes: 1440
       }
     }
@@ -158,7 +160,7 @@
     if (!state.cfg.strictTamperLock || acc.mode === "none") return false;
     if (acc.mode === "time_delay") return true;
     if (acc.mode === "partner_pin") return !!state.status.partnerPinSet;
-    return !!acc.partnerEmail && !!acc.emailVerified;
+    return acc.mode === "mobile_app" && acc.partnerLinkStatus === "active" && !!acc.partnerLinkId;
   }
 
   // --- Specular Pointer Tracking ---
@@ -246,20 +248,12 @@
   // --- Load Config (ONLY on boot, retry, or server response) ---
   function populateConfigInputs() {
     document.getElementById("inpPartnerName").value = state.cfg.accountability.partnerName || "";
-    document.getElementById("inpPartnerEmail").value = state.cfg.accountability.partnerEmail || "";
-    document.getElementById("inpSmtpUser").value = state.cfg.accountability.smtpUsername || "";
-    document.getElementById("inpSmtpHost").value = state.cfg.accountability.smtpHost || "smtp.gmail.com";
-    document.getElementById("inpSmtpPort").value = state.cfg.accountability.smtpPort || 587;
+    const invEmail = document.getElementById("inpInvitePartnerEmail");
+    if (invEmail && !invEmail.value) invEmail.value = state.cfg.accountability.partnerAccountEmail || "";
+    const invName = document.getElementById("inpInvitePartnerName");
+    if (invName && !invName.value) invName.value = state.cfg.accountability.partnerName || "";
     document.getElementById("inpMotivational").value = state.cfg.motivationalMessage || "";
     document.getElementById("inpFocusCustomMins").value = state.cfg.focusDefaultMinutes || 60;
-    syncProviderPillFromHost(state.cfg.accountability.smtpHost || "smtp.gmail.com");
-  }
-
-  function syncProviderPillFromHost(host) {
-    const h = (host || "").toLowerCase();
-    document.querySelectorAll("#providerPills .delay-pill").forEach((p) => {
-      p.classList.toggle("active", h === (p.dataset.host || "").toLowerCase());
-    });
   }
 
   function applyServerConfig(cfgObj) {
@@ -374,15 +368,32 @@
       const cfgResp = await pipeCall({ cmd: "GET_CONFIG" });
       if (cfgResp && cfgResp.ok && cfgResp.config) {
         applyServerConfig(cfgResp.config);
-        state.selectedPartnerMode = state.cfg.accountability.mode || "email";
+        state.selectedPartnerMode = normalizePartnerMode(state.cfg.accountability.mode);
         populateConfigInputs();
         render();
       }
     }
+    await drainDecisionEvents();
     const upd = await pipeCall({ cmd: "GET_UPDATE_STATUS" });
     if (upd && upd.ok && upd.update) {
       applyUpdateInfo(upd.update);
     }
+  }
+
+  async function drainDecisionEvents() {
+    if (!state.online) return;
+    const ev = await pipeCall({ cmd: "POLL_DECISION_EVENTS" });
+    if (!ev || !ev.ok || !Array.isArray(ev.events) || !ev.events.length) return;
+    for (const item of ev.events) {
+      const kind = item.status === "approved" || item.status === "linked" ? "ok"
+        : item.status === "denied" ? "err" : "warn";
+      toast(item.message || item.label || "تحديث من شريك الأمان", kind);
+    }
+    const cfgResp = await pipeCall({ cmd: "GET_CONFIG" });
+    if (cfgResp && cfgResp.ok && cfgResp.config) {
+      applyServerConfig(cfgResp.config);
+    }
+    await refreshPending();
   }
 
   async function loadAll() {
@@ -401,7 +412,7 @@
     const cfgResp = await pipeCall({ cmd: "GET_CONFIG" });
     if (cfgResp && cfgResp.ok && cfgResp.config) {
       applyServerConfig(cfgResp.config);
-      state.selectedPartnerMode = state.cfg.accountability.mode || "email";
+      state.selectedPartnerMode = normalizePartnerMode(state.cfg.accountability.mode);
       populateConfigInputs();
     }
     await refreshPending();
@@ -474,13 +485,38 @@
   }
 
   function openCodeEntryModal(requestId, label, delaySeconds = 0) {
-    const mode = state.cfg.accountability.mode;
-    let hint = "أدخل رمز الموافقة المكون من 8 حروف الذي أرسله لك شريك الأمان:";
-    let labelTxt = "رمز الموافقة الخاص بهذا الطلب";
-    if (mode === "partner_pin") {
-      hint = "اطلب من شريك الأمان إدخال الرمز السري لتنفيذ هذا الإجراء وحده:";
-      labelTxt = "الرمز السري للشريك";
-    } else if (mode === "time_delay" && delaySeconds > 0) {
+    const mode = normalizePartnerMode(state.cfg.accountability.mode);
+    if (mode === "mobile_app") {
+      openModal(
+        `بانتظار قرار شريك الأمان [${requestId}]`,
+        `<div class="pending-box" style="margin:0 0 12px;">
+           <div style="font-weight:700;margin-bottom:4px;">الإجراء المطلوب فقط:</div>
+           <div>${escapeHtml(label)}</div>
+         </div>
+         <p class="muted-small" style="line-height:1.8;">تم إرسال الطلب إلى <strong>تطبيق قَيد على جوال شريك الأمان</strong>.<br/>بمجرد أن يضغط الشريك «سماح» سيُنفّذ هذا الإجراء فوراً حتى لو تأخر أو أُغلق الجهاز.</p>`,
+        async () => {
+          const r = await pipeCall({ cmd: "CHECK_PARTNER_SYNC" });
+          if (r && r.ok) {
+            if (r.config) applyServerConfig(r.config);
+            if (Array.isArray(r.events) && r.events.length) {
+              for (const ev of r.events) {
+                toast(ev.message || ev.label, ev.status === "denied" ? "err" : "ok");
+              }
+              await refreshPending();
+              return true;
+            }
+          }
+          toast("لا يزال الطلب بانتظار قرار شريك الأمان.", "ok");
+          return false;
+        },
+        "تحديث الحالة الآن"
+      );
+      return;
+    }
+
+    let hint = "اطلب من شريك الأمان إدخال الرمز السري لتنفيذ هذا الإجراء وحده:";
+    let labelTxt = "الرمز السري للشريك";
+    if (mode === "time_delay" && delaySeconds > 0) {
       const hrs = Math.floor(delaySeconds / 3600);
       const mins = Math.floor((delaySeconds % 3600) / 60);
       hint = `بدأ مؤقت التهدئة لهذا الطلب — المتبقي حالياً: ${hrs} ساعة و ${mins} دقيقة. يمكنك إغلاق النافذة والعودة من «طلبات معلّقة» بالأعلى.`;
@@ -497,7 +533,7 @@
        ${(mode === "time_delay" && delaySeconds > 0) ? "" : `
          <div class="field">
            <label>${labelTxt}</label>
-           <input id="mApprovalCode" dir="ltr" autocomplete="off" placeholder="مثال: A7K9M2P4" />
+           <input id="mApprovalCode" dir="ltr" autocomplete="off" placeholder="الرمز السري" />
          </div>`}`,
       async () => {
         const codeEl = document.getElementById("mApprovalCode");
@@ -512,8 +548,6 @@
             state.selectedPartnerMode = r.unlockedTargetMode;
             const pinEl = document.getElementById("inpPartnerPin");
             if (pinEl) pinEl.value = "";
-            const passEl = document.getElementById("inpSmtpPass");
-            if (passEl) passEl.value = "";
             if (r.config) applyServerConfig(r.config);
             else render();
             toast(`تم اجتياز الأمان الحالي ✓ — يمكنك الآن ضبط «${modeLabels[r.unlockedTargetMode] || r.unlockedTargetMode}» وحفظها.`, "ok");
@@ -547,6 +581,7 @@
       return;
     }
     el.innerHTML = state.pendingList.map((item) => {
+      const isMobile = item.mode === "mobile_app";
       const rem = item.remainingSeconds > 0
         ? ` · متبقٍ ${Math.floor(item.remainingSeconds / 3600)} س ${Math.floor((item.remainingSeconds % 3600) / 60)} د`
         : "";
@@ -554,10 +589,10 @@
         <div class="list-row">
           <div>
             <strong>${escapeHtml(item.detail || item.action)}</strong>
-            <small>رقم الطلب: ${escapeHtml(item.requestId)}${rem}</small>
+            <small>رقم الطلب: ${escapeHtml(item.requestId)}${isMobile ? " · بانتظار قرار الشريك في الجوال" : ""}${rem}</small>
           </div>
           <div class="inline-actions" style="margin:0;">
-            <button class="pill-btn primary sm" data-p-enter="${escapeHtml(item.requestId)}">إدخال الرمز</button>
+            <button class="pill-btn primary sm" data-p-enter="${escapeHtml(item.requestId)}">${isMobile ? "التحقق من القرار" : "إدخال الرمز"}</button>
             <button class="pill-btn soft sm" data-p-cancel="${escapeHtml(item.requestId)}">إلغاء</button>
           </div>
         </div>`;
@@ -757,16 +792,16 @@
     });
 
     const badgeMap = {
-      email: document.getElementById("badgeModeEmail"),
+      mobile_app: document.getElementById("badgeModeMobile"),
       partner_pin: document.getElementById("badgeModePin"),
       time_delay: document.getElementById("badgeModeDelay")
     };
-    ["email", "partner_pin", "time_delay"].forEach((m) => {
+    ["mobile_app", "partner_pin", "time_delay"].forEach((m) => {
       const b = badgeMap[m];
       if (!b) return;
       b.classList.remove("hidden", "locked", "unlocked-target");
       if (!locked) {
-        if (m === "email") b.textContent = "الافتراضي";
+        if (m === "mobile_app") b.textContent = "الافتراضي";
         else b.classList.add("hidden");
       } else if (m === activeMode) {
         b.textContent = "مفعّل ومقفل ✓";
@@ -793,12 +828,30 @@
       }
     }
 
-    document.getElementById("modePanelEmail").classList.toggle("hidden", shownPanelMode !== "email");
+    document.getElementById("modePanelMobile").classList.toggle("hidden", shownPanelMode !== "mobile_app");
     document.getElementById("modePanelPin").classList.toggle("hidden", shownPanelMode !== "partner_pin");
     document.getElementById("modePanelDelay").classList.toggle("hidden", shownPanelMode !== "time_delay");
     document.querySelectorAll("#delayPills .delay-pill").forEach((p) => {
       p.classList.toggle("active", +p.dataset.mins === state.selectedDelayMins);
     });
+
+    // Update Mobile App Partner Panel Steps
+    const acc = state.cfg.accountability || {};
+    const signedIn = !!acc.ownerAccountEmail;
+    const linkStatus = acc.partnerLinkStatus || "none";
+    document.getElementById("mobileStepAuth").classList.toggle("hidden", signedIn);
+    document.getElementById("mobileStepSignedIn").classList.toggle("hidden", !signedIn);
+    if (signedIn) {
+      document.getElementById("lblOwnerEmail").textContent = acc.ownerAccountEmail;
+      document.getElementById("mobileInviteForm").classList.toggle("hidden", linkStatus === "pending" || linkStatus === "active");
+      document.getElementById("mobileInvitePending").classList.toggle("hidden", linkStatus !== "pending");
+      document.getElementById("mobileLinkedActive").classList.toggle("hidden", linkStatus !== "active");
+      document.getElementById("lblPendingPartnerEmail").textContent = acc.partnerAccountEmail || "";
+      document.getElementById("lblActivePartnerInfo").textContent =
+        `الشريك: ${acc.partnerName ? acc.partnerName + " — " : ""}${acc.partnerAccountEmail || ""}`;
+      document.getElementById("activateMobileModeBtn").classList.toggle("hidden", activeMode === "mobile_app" && !unlockedMode);
+      document.getElementById("authLogoutBtn").disabled = (locked && activeMode === "mobile_app");
+    }
 
     renderPendingList();
   }
@@ -1051,15 +1104,14 @@
   });
 
   const modeLabels = {
-    email: "الموافقة بالبريد الإلكتروني",
+    mobile_app: "موافقة تطبيق قَيد (الجوال)",
     partner_pin: "رمز شريك الأمان",
     time_delay: "مؤقت التهدئة"
   };
 
   function normalizePartnerMode(m) {
-    if (m === "partner_pin" || m === "time_delay" || m === "email") return m;
-    if (m === "email_and_delay") return "email";
-    return "email";
+    if (m === "partner_pin" || m === "time_delay" || m === "mobile_app") return m;
+    return "mobile_app";
   }
 
   function isTargetModeUnlocked(targetMode) {
@@ -1127,88 +1179,91 @@
     });
   });
 
-  document.querySelectorAll("#providerPills .delay-pill").forEach((pill) => {
-    pill.addEventListener("click", () => {
-      document.querySelectorAll("#providerPills .delay-pill").forEach((x) => x.classList.remove("active"));
-      pill.classList.add("active");
-      document.getElementById("inpSmtpHost").value = pill.dataset.host;
-      document.getElementById("inpSmtpPort").value = pill.dataset.port;
-    });
-  });
-
-  document.getElementById("openAppPassHelpBtn").addEventListener("click", () => {
-    const host = document.getElementById("inpSmtpHost").value.toLowerCase();
-    let url = "https://myaccount.google.com/apppasswords";
-    if (host.includes("outlook") || host.includes("office365")) url = "https://account.live.com/proofs/manage/additional";
-    else if (host.includes("yahoo")) url = "https://login.yahoo.com/account/security/app-passwords";
-    nativeSend("open_external", { url });
-  });
-
-  // Strip spaces & invisible RTL chars visibly inside App Password input
-  const appPassInput = document.getElementById("inpSmtpPass");
-  const appPassHint = document.getElementById("appPassLenHint");
-  function normalizeAppPassInput() {
-    const cleaned = cleanSecret(appPassInput.value);
-    if (cleaned !== appPassInput.value) appPassInput.value = cleaned;
-    if (cleaned.length === 0) appPassHint.textContent = "";
-    else if (cleaned.length === 16) {
-      appPassHint.textContent = "(16/16 ✓)";
-      appPassHint.style.color = "var(--accent-2)";
+  // --- Mobile App Partner Account & Invite Wiring ---
+  async function handleAuth(cmd) {
+    if (!state.online) return toast("وضع المعاينة — شغّل المثبّت أولاً.", "warn");
+    const email = document.getElementById("inpAuthEmail").value.trim();
+    const password = document.getElementById("inpAuthPass").value;
+    if (!email.includes("@") || password.length < 6) {
+      return toast("أدخل بريداً صحيحاً وكلمة مرور من 6 خانات على الأقل.", "warn");
+    }
+    toast(cmd === "AUTH_SIGNUP" ? "جاري إنشاء الحساب..." : "جاري تسجيل الدخول...", "ok");
+    const r = await pipeCall({ cmd, email, password });
+    document.getElementById("inpAuthPass").value = "";
+    if (!r || !r.ok) {
+      return toast(r?.error || "تعذّر إتمام المصادقة.", "err");
+    }
+    if (r.emailConfirmationRequired) {
+      return toast(r.message || "أكّد بريدك الإلكتروني ثم سجّل الدخول.", "ok");
+    }
+    if (r.config) applyServerConfig(r.config);
+    toast("تم تسجيل دخول الجهاز بنجاح ✓", "ok");
+  }
+  document.getElementById("authLoginBtn").addEventListener("click", () => handleAuth("AUTH_LOGIN"));
+  document.getElementById("authSignupBtn").addEventListener("click", () => handleAuth("AUTH_SIGNUP"));
+  document.getElementById("authLogoutBtn").addEventListener("click", async () => {
+    const r = await pipeCall({ cmd: "AUTH_LOGOUT" });
+    if (r && r.ok && r.config) {
+      applyServerConfig(r.config);
+      toast("تم تسجيل الخروج.", "ok");
     } else {
-      appPassHint.textContent = `(${cleaned.length} حرف)`;
-      appPassHint.style.color = "var(--amber)";
+      toast(r?.error || "لا يمكن تسجيل الخروج حالياً.", "warn");
+    }
+  });
+
+  document.getElementById("sendInviteBtn").addEventListener("click", async () => {
+    const partnerEmail = document.getElementById("inpInvitePartnerEmail").value.trim();
+    const partnerName = document.getElementById("inpInvitePartnerName").value.trim();
+    if (!partnerEmail.includes("@")) return toast("أدخل بريد شريك الأمان بشكل صحيح.", "warn");
+    toast("جاري إرسال دعوة الربط...", "ok");
+    const r = await pipeCall({ cmd: "SEND_PARTNER_INVITE", partnerEmail, partnerName });
+    if (r && r.ok && r.config) {
+      applyServerConfig(r.config);
+      toast("تم إرسال دعوة الربط — اطلب من الشريك قبولها من تطبيق قَيد ✓", "ok");
+    } else {
+      toast(r?.error || "تعذّر إرسال الدعوة.", "err");
+    }
+  });
+
+  async function triggerPartnerSync() {
+    if (!state.online) return;
+    const r = await pipeCall({ cmd: "CHECK_PARTNER_SYNC" });
+    if (r && r.ok) {
+      if (r.config) applyServerConfig(r.config);
+      if (Array.isArray(r.events)) {
+        r.events.forEach((ev) => toast(ev.message || ev.label, ev.status === "denied" ? "err" : "ok"));
+      } else {
+        toast("تمت المزامنة ✓", "ok");
+      }
+      await refreshPending();
+    } else {
+      toast("تعذّر الاتصال بخادم الموافقات.", "warn");
     }
   }
-  appPassInput.addEventListener("input", normalizeAppPassInput);
-  appPassInput.addEventListener("paste", () => setTimeout(normalizeAppPassInput, 0));
-  document.getElementById("toggleAppPassBtn").addEventListener("click", () => {
-    appPassInput.type = (appPassInput.type === "password") ? "text" : "password";
-  });
+  document.getElementById("syncPartnerBtn").addEventListener("click", triggerPartnerSync);
+  document.getElementById("syncPendingInviteBtn").addEventListener("click", triggerPartnerSync);
+  document.getElementById("syncActiveBtn").addEventListener("click", triggerPartnerSync);
 
-  document.getElementById("testEmailBtn").addEventListener("click", async () => {
-    const cleanPass = cleanSecret(appPassInput.value);
-    toast("جاري إرسال رسالة تجربة...", "ok");
-    const r = await pipeCall({
-      cmd: "TEST_EMAIL",
-      smtpHost: document.getElementById("inpSmtpHost").value.trim(),
-      smtpPort: parseInt(document.getElementById("inpSmtpPort").value, 10) || 587,
-      smtpUsername: document.getElementById("inpSmtpUser").value.trim(),
-      smtpPasswordPlain: cleanPass,
-      partnerEmail: document.getElementById("inpPartnerEmail").value.trim(),
-      smtpUseTls: true
-    });
-    if (r && r.ok) {
-      toast("وصلت رسالة التجربة لبريد شريكك بنجاح! اضغط الآن «حفظ إعدادات البريد» لتثبيتها ✓", "ok");
-      // Keep the user's typed emails & password intact — DO NOT call loadAll()!
-      const typedPartner = document.getElementById("inpPartnerEmail").value.trim();
-      const typedUser = document.getElementById("inpSmtpUser").value.trim();
-      if (state.cfg.accountability.partnerEmail === typedPartner &&
-          state.cfg.accountability.smtpUsername === typedUser) {
-        state.cfg.accountability.emailVerified = true;
-      }
-      updateStatusUiOnly();
-    } else {
-      toast("تعذر الإرسال: " + ((r && r.error) ? r.error : "تحقق من البريد وكلمة مرور التطبيقات"), "err");
+  document.getElementById("cancelInviteBtn").addEventListener("click", async () => {
+    const r = await pipeCall({ cmd: "CANCEL_PARTNER_INVITE" });
+    if (r && r.ok && r.config) {
+      applyServerConfig(r.config);
+      toast("تم إلغاء دعوة الربط.", "ok");
     }
   });
 
-  document.getElementById("saveEmailBtn").addEventListener("click", () => {
-    const partnerEmail = document.getElementById("inpPartnerEmail").value.trim();
-    if (!partnerEmail.includes("@")) return toast("أدخل بريد شريك الأمان بشكل صحيح.", "warn");
-    const payload = {
-      mode: "email",
-      partnerEmail,
-      smtpUsername: document.getElementById("inpSmtpUser").value.trim(),
-      smtpHost: document.getElementById("inpSmtpHost").value.trim() || "smtp.gmail.com",
-      smtpPort: parseInt(document.getElementById("inpSmtpPort").value, 10) || 587,
-      smtpPasswordPlain: cleanSecret(appPassInput.value)
-    };
-    const label = `تحديث إعدادات البريد الإلكتروني للشريك (${partnerEmail})`;
-    if (isTargetModeUnlocked("email")) {
-      saveAccountabilityViaUnlockedSwitch("email", label, payload);
+  document.getElementById("activateMobileModeBtn").addEventListener("click", () => {
+    const payload = { mode: "mobile_app" };
+    const label = "تفعيل طريقة «موافقة تطبيق قَيد (الجوال)»";
+    if (isTargetModeUnlocked("mobile_app")) {
+      saveAccountabilityViaUnlockedSwitch("mobile_app", label, payload);
       return;
     }
     requestLoosen("CHANGE_ACCOUNTABILITY", label, payload);
+  });
+
+  document.getElementById("reqUnlinkBtn").addEventListener("click", () => {
+    requestLoosen("UNLINK_PARTNER", "فك ارتباط شريك الأمان بهذا الجهاز", {});
   });
 
   document.getElementById("savePinBtn").addEventListener("click", () => {
@@ -1254,20 +1309,20 @@
 
   document.getElementById("sendRecoveryBtn").addEventListener("click", async () => {
     if (!state.online) return toast("وضع المعاينة — شغّل المثبّت أولاً.", "warn");
-    toast("جاري إنشاء وإرسال رمز طوارئ سري لشريكك...", "ok");
-    const r = await pipeCall({ cmd: "SEND_RECOVERY_CODE" });
+    toast("جاري توليد ورفع رمز طوارئ جديد إلى تطبيق شريك الأمان...", "ok");
+    const r = await pipeCall({ cmd: "REGENERATE_RECOVERY_CODE" });
     if (r && r.ok) {
-      toast("تم إرسال رمز الطوارئ لمرة واحدة إلى بريد شريكك بنجاح ✓", "ok");
+      toast("تم تحديث رمز الطوارئ — سيظهر داخل تطبيق قَيد على جوال شريكك فقط ✓", "ok");
       if (r.config) applyServerConfig(r.config);
     } else {
-      toast(r?.error || "تعذّر إرسال رمز الطوارئ.", "err");
+      toast(r?.error || "تعذّر تحديث رمز الطوارئ.", "err");
     }
   });
 
   document.getElementById("useRecoveryBtn").addEventListener("click", () => {
     openModal(
-      "استخدام رمز الطوارئ السري (بدون بريد أو إنترنت)",
-      `<p class="muted-small" style="margin-bottom:10px;line-height:1.7;">أدخل رمز الطوارئ المكوّن من 16 حرفاً الذي وصَل شريك الأمان (يُستخدم لمرة واحدة فقط):</p>
+      "استخدام رمز الطوارئ السري (بدون إنترنت)",
+      `<p class="muted-small" style="margin-bottom:10px;line-height:1.7;">أدخل رمز الطوارئ المكوّن من 16 حرفاً الظاهر داخل تطبيق شريك الأمان (يُستخدم لمرة واحدة فقط):</p>
        <div class="field" style="margin-bottom:10px;">
          <label>رمز الطوارئ</label>
          <input id="mRecCode" dir="ltr" autocomplete="off" placeholder="XXXX-XXXX-XXXX-XXXX" />
@@ -1275,7 +1330,7 @@
        <div class="field">
          <label>الإجراء المطلوب</label>
          <select id="mRecTarget">
-           <option value="RESET_ACCOUNTABILITY">فك قفل الإعدادات لإعادة ضبط بريد/رمز الشريك</option>
+           <option value="RESET_ACCOUNTABILITY">فك ارتباط الشريك لإعادة ضبط طريقة الأمان</option>
            <option value="UNINSTALL">تجهيز إزالة برنامج قَيد بالكامل</option>
          </select>
        </div>`,
@@ -1707,7 +1762,8 @@
       diagRowHtml("ملف مصادقة الإضافة (ext_token.json)", "حماية ضد تزوير نبض الإضافة", d.extTokenPresent ? "ok" : "warn", d.extTokenPresent ? "موجود ✓" : "غير موجود"),
       diagRowHtml("نبض إضافة المتصفح", hbAge + aliveListText, d.extAlive ? "ok" : (d.enforceExtensionLock ? "err" : "warn"), d.extAlive ? "متصلة ✓" : "غير متصلة"),
       diagRowHtml("قاعدة المواقع الإباحية المحلية", `${adultCount.toLocaleString("en-US")} نطاق محظور محلياً`, adultCount >= 500 ? "ok" : "warn", adultCount >= 500 ? "محدّثة ✓" : "أولية"),
-      diagRowHtml("شريك الأمان", `الوضع: ${d.accountabilityMode || "email"}`, d.partnerConfigured ? "ok" : "warn", d.partnerConfigured ? "مربوط ✓" : "غير مكتمل"),
+      diagRowHtml("شريك الأمان", `الوضع: ${d.accountabilityMode || "mobile_app"} · الربط: ${d.partnerLinkStatus || "none"}`, d.partnerConfigured ? "ok" : "warn", d.partnerConfigured ? "مربوط ✓" : "غير مكتمل"),
+      diagRowHtml("مزامنة تطبيق الجوال", d.supabaseConfigured ? "خادم الموافقات مهيّأ" : "بانتظار وضع مفاتيح Supabase", d.partnerSyncOnline ? "ok" : "warn", d.partnerSyncOnline ? "متصل ✓" : "غير متصل"),
       diagRowHtml("رمز الطوارئ الأوفلاين", "مُخزّن كـ Hash مقفول بـ SYSTEM فقط", d.recoveryCodeSet ? "ok" : "warn", d.recoveryCodeSet ? "جاهز ✓" : "غير مُنشأ")
     ].join("");
 
@@ -1733,6 +1789,9 @@
       `disableIncognito: ${!!d.disableIncognito}`,
       `blockNewApps: ${!!d.blockNewApps}`,
       `accountabilityMode: ${d.accountabilityMode}`,
+      `partnerLinkStatus: ${d.partnerLinkStatus || "none"}`,
+      `partnerSyncOnline: ${!!d.partnerSyncOnline}`,
+      `supabaseConfigured: ${!!d.supabaseConfigured}`,
       `partnerConfigured: ${!!d.partnerConfigured}`,
       `recoveryCodeSet: ${!!d.recoveryCodeSet}`,
       `pendingRequestCount: ${d.pendingRequestCount || 0}`

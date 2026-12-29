@@ -461,15 +461,15 @@
           </div>
         </div>
 
-        <!-- 3 Simple Mode Choice Cards (Email default first!) -->
+        <!-- 3 Simple Mode Choice Cards (Qayd Mobile App default first!) -->
         <div class="choice-grid" id="partnerModeCards">
-          <button class="glass-card choice-card interactive-glass" data-mode="email">
-            <div class="choice-badge recommended" id="badgeModeEmail">الافتراضي</div>
+          <button class="glass-card choice-card interactive-glass" data-mode="mobile_app">
+            <div class="choice-badge recommended" id="badgeModeMobile">الافتراضي</div>
             <div class="choice-icon violet">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
             </div>
-            <h3>الموافقة بالبريد الإلكتروني</h3>
-            <p>اختر Gmail أو Outlook بزر واحد — ويُرسل رمز الموافقة تلقائياً إلى بريد شريكك عند أي تعديل أو حذف.</p>
+            <h3>موافقة تطبيق قَيد (الجوال)</h3>
+            <p>يصل طلب الموافقة فوراً لإشعار جوال شريكك — ويقرر ببساطة «سماح» أو «رفض» بدون بريد أو إعدادات معقدة.</p>
           </button>
 
           <button class="glass-card choice-card interactive-glass" data-mode="partner_pin">
@@ -478,7 +478,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
             </div>
             <h3>رمز شريك الأمان</h3>
-            <p>بدون بريد أو إنترنت: صديقك أو أحد والديك يضع رمزاً سرياً خاصاً به لا تعرفه أنت.</p>
+            <p>بدون إنترنت أو حسابات: صديقك أو أحد والديك يضع رمزاً سرياً خاصاً به لا تعرفه أنت.</p>
           </button>
 
           <button class="glass-card choice-card interactive-glass" data-mode="time_delay">
@@ -532,58 +532,76 @@
           <button class="pill-btn primary" id="saveDelayBtn">تطبيق مؤقت التهدئة</button>
         </div>
 
-        <div class="glass-card panel mode-panel hidden" id="modePanelEmail">
-          <h3>ربط البريد الإلكتروني ببساطة</h3>
-          <p class="muted-small">اختر نوع البريد الذي سيُرسل منه التنبيه، ثم أدخل البيانات فقط — لا حاجة لأي إعدادات تقنية! (ملاحظة: حسابات Google الخاضعة لـ Family Link ترفض الإرسال عبر SMTP — استخدم أي بريد عادي غير خاضع للرقابة كبريد إرسال).</p>
-          <div class="provider-pills" id="providerPills">
-            <button class="delay-pill active" data-host="smtp.gmail.com" data-port="587">Gmail</button>
-            <button class="delay-pill" data-host="smtp-mail.outlook.com" data-port="587">Outlook / Hotmail</button>
-            <button class="delay-pill" data-host="smtp.mail.yahoo.com" data-port="587">Yahoo</button>
-          </div>
-          <div class="form-row">
-            <div class="field">
-              <label>بريد شريك الأمان (المستلِم)</label>
-              <input type="email" id="inpPartnerEmail" dir="ltr" placeholder="partner@example.com" />
-            </div>
-            <div class="field">
-              <label>بريد الإرسال (بريدك)</label>
-              <input type="email" id="inpSmtpUser" dir="ltr" placeholder="yourname@gmail.com" />
-            </div>
-            <div class="field">
-              <label>كلمة مرور التطبيقات <span id="appPassLenHint" style="color:var(--accent);font-weight:700;"></span></label>
-              <div style="display:flex;gap:6px;align-items:center;">
-                <input type="password" id="inpSmtpPass" dir="ltr" autocomplete="off" spellcheck="false" placeholder="16 حرفاً من حساب بريد الإرسال" />
-                <button type="button" class="pill-btn soft sm" id="toggleAppPassBtn" title="إظهار / إخفاء">👁</button>
-              </div>
-            </div>
-          </div>
-          <div class="inline-actions">
-            <button class="pill-btn soft" id="openAppPassHelpBtn">كيف أحصل على كلمة مرور التطبيقات؟</button>
-            <button class="pill-btn soft" id="testEmailBtn">إرسال رسالة تجربة</button>
-            <button class="pill-btn primary" id="saveEmailBtn">حفظ إعدادات البريد</button>
-          </div>
-          <p class="muted-small" style="margin-top:10px;">إذا تعطل بريد الإرسال بسبب Family Link أو حذف كلمة المرور، يمكنك تغيير <strong>بريد الإرسال</strong> وكلمة مرور التطبيقات مباشرة بعد نجاح «إرسال رسالة تجربة» لنفس بريد الشريك.</p>
+        <div class="glass-card panel mode-panel hidden" id="modePanelMobile">
+          <h3>الربط بتطبيق قَيد على جوال شريك الأمان</h3>
+          <p class="muted-small">سجّل دخولك بحسابك ثم أدخل بريد شريك الأمان (حساب مختلف) لإرسال دعوة ربط — لا يُقفل الجهاز إلا بعد قبول الشريك من تطبيقه.</p>
 
-          <details class="adv-details">
-            <summary>إعدادات متقدمة (لا تحتاج تعديلها عادة)</summary>
-            <div class="form-row" style="margin-top:12px;">
+          <div id="mobileStepAuth">
+            <div class="form-row">
               <div class="field">
-                <label>الخادم (Host)</label>
-                <input type="text" id="inpSmtpHost" />
+                <label>بريدك الإلكتروني (حسابك)</label>
+                <input type="email" id="inpAuthEmail" dir="ltr" placeholder="you@example.com" />
               </div>
               <div class="field">
-                <label>المنفذ (Port)</label>
-                <input type="number" id="inpSmtpPort" />
+                <label>كلمة المرور</label>
+                <input type="password" id="inpAuthPass" dir="ltr" autocomplete="off" placeholder="6 خانات أو أكثر" />
               </div>
             </div>
-          </details>
+            <div class="inline-actions">
+              <button class="pill-btn primary" id="authLoginBtn">تسجيل الدخول</button>
+              <button class="pill-btn soft" id="authSignupBtn">إنشاء حساب جديد</button>
+            </div>
+          </div>
+
+          <div id="mobileStepSignedIn" class="hidden">
+            <div class="pending-box" style="margin-bottom:12px;">
+              <div><strong>حساب هذا الجهاز:</strong> <span id="lblOwnerEmail" dir="ltr"></span></div>
+              <button type="button" class="pill-btn soft sm" id="authLogoutBtn" style="margin-top:8px;">تسجيل الخروج</button>
+            </div>
+
+            <div id="mobileInviteForm">
+              <div class="form-row">
+                <div class="field">
+                  <label>بريد شريك الأمان (حساب الشريك في التطبيق)</label>
+                  <input type="email" id="inpInvitePartnerEmail" dir="ltr" placeholder="partner@example.com" />
+                </div>
+                <div class="field">
+                  <label>اسم الشريك (اختياري)</label>
+                  <input type="text" id="inpInvitePartnerName" placeholder="مثال: أخي محمد" />
+                </div>
+              </div>
+              <div class="inline-actions">
+                <button class="pill-btn primary" id="sendInviteBtn">إرسال طلب الربط</button>
+                <button class="pill-btn soft" id="syncPartnerBtn">تحديث الحالة الآن</button>
+              </div>
+            </div>
+
+            <div id="mobileInvitePending" class="pending-box hidden" style="margin-top:10px;">
+              <div><strong>بانتظار قبول شريك الأمان:</strong> <span id="lblPendingPartnerEmail" dir="ltr"></span></div>
+              <p class="muted-small" style="margin-top:6px;">افتح تطبيق قَيد على جوال الشريك واقبل الدعوة. لن تُقفل الإعدادات قبل القبول.</p>
+              <div class="inline-actions" style="margin-top:8px;">
+                <button class="pill-btn primary sm" id="syncPendingInviteBtn">تحقق من القبول الآن</button>
+                <button class="pill-btn soft sm" id="cancelInviteBtn">إلغاء الدعوة</button>
+              </div>
+            </div>
+
+            <div id="mobileLinkedActive" class="pending-box hidden" style="margin-top:10px;">
+              <div><strong>مرتبط ومقفل بتطبيق قَيد ✓</strong></div>
+              <div class="muted-small" id="lblActivePartnerInfo" style="margin-top:4px;"></div>
+              <div class="inline-actions" style="margin-top:10px;">
+                <button class="pill-btn soft sm" id="syncActiveBtn">مزامنة الآن</button>
+                <button class="pill-btn primary hidden" id="activateMobileModeBtn">تفعيل طريقة تطبيق قَيد الآن</button>
+                <button class="pill-btn danger sm" id="reqUnlinkBtn">طلب فك الارتباط</button>
+              </div>
+            </div>
+          </div>
         </div>
 
         <!-- Partner Tamper Alerts -->
         <div class="glass-card toggle-card interactive-glass" style="margin-bottom:16px;">
           <div class="toggle-info">
             <strong>تنبيه الشريك عند محاولة العبث أو 3 مخالفات خلال دقيقتين</strong>
-            <span>يرسل بريداً تلقائياً لشريكك عند محاولة إيقاف الخدمة أو رصد 3 مخالفات خلال دقيقتين</span>
+            <span>يرسل إشعاراً فورياً لتطبيق شريكك عند محاولة إيقاف الخدمة أو رصد 3 مخالفات خلال دقيقتين</span>
           </div>
           <label class="liquid-switch"><input type="checkbox" id="swTamperAlert" /><span></span></label>
         </div>
@@ -596,7 +614,7 @@
               <span class="muted-small">كل طلب تعطيل أو حذف يُرسل منفصلاً ولا ينفّذ إلا الإجراء المحدد فيه فقط. إضافة كلمات أو مواقع جديدة تتم فوراً بدون إذن!</span>
             </div>
             <div class="inline-actions">
-              <button class="pill-btn soft sm" id="sendRecoveryBtn">إرسال رمز طوارئ للشريك</button>
+              <button class="pill-btn soft sm" id="sendRecoveryBtn">تجديد رمز الطوارئ في جوال الشريك</button>
               <button class="pill-btn soft sm" id="useRecoveryBtn">استخدام رمز الطوارئ</button>
               <button class="pill-btn danger" id="reqUninstallBtn">طلب إزالة البرنامج</button>
             </div>
@@ -657,10 +675,10 @@
       </div>
       <div class="onb-slide" data-slide="1">
         <div class="onb-icon blue">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="6" y="2" width="12" height="20" rx="2.5"/><line x1="12" y1="18" x2="12.01" y2="18"/></svg>
         </div>
-        <h2>اربط شريكك بالبريد بسهولة</h2>
-        <p>اختر <strong>Gmail أو Outlook</strong> بزر واحد، ثم أدخل بريد شريكك وكلمة مرور التطبيقات — أو استخدم <strong>رمز الشريك</strong> أو <strong>مؤقت 24 ساعة</strong> كبدائل فورية.</p>
+        <h2>اربط شريكك عبر تطبيق قَيد</h2>
+        <p>سجّل دخولك وأرسل دعوة لحساب شريك الأمان على جواله — ليصلك قراره <strong>«سماح» أو «رفض»</strong> فوراً، أو استخدم <strong>رمز الشريك</strong> أو <strong>مؤقت التهدئة</strong> بدون إنترنت.</p>
       </div>
       <div class="onb-slide" data-slide="2">
         <div class="onb-icon violet">

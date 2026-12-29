@@ -102,7 +102,8 @@ inline bool EnforceAntiTamperProcesses(bool strictLock) {
                     ContainsW(cmd, L"qayd") ||
                     ContainsW(cmd, L"programdata\\qayd") ||
                     ContainsW(cmd, L"program files\\qayd") ||
-                    ContainsW(cmd, L"services\\qayd");
+                    ContainsW(cmd, L"services\\qayd") ||
+                    (ContainsW(cmd, L"supabase.co") && ContainsW(cmd, L"hosts"));
 
                 bool dangerousAction =
                     ContainsW(cmd, L"stop") || ContainsW(cmd, L"delete") ||

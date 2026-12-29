@@ -14,8 +14,8 @@
 #include "dns_proxy.hpp"
 #include "event_log.hpp"
 #include "local_http.hpp"
+#include "partner_sync.hpp"
 #include "pipe_ipc.hpp"
-#include "smtp_mailer.hpp"
 #include "tamper_guard.hpp"
 #include "update_manager.hpp"
 
@@ -56,6 +56,7 @@ qayd::accountability::AccountabilityManager g_accMgr;
 qayd::events::EventLog g_eventLog;
 qayd::updater::UpdateManager g_updater;
 qayd::ipc::PipeServer* g_pipeServerPtr = nullptr;
+qayd::partner_sync::PartnerSyncManager* g_partnerSyncPtr = nullptr;
 std::string g_extAuthToken;
 std::atomic<uint64_t> g_lastTamperEmailTickMs{ 0 };
 std::atomic<uint64_t> g_lastViolationEmailTickMs{ 0 };
@@ -78,26 +79,17 @@ std::string BaseDomainForDedup(const std::string& input) {
     return (prevDot == std::string::npos) ? s : s.substr(prevDot + 1);
 }
 
-void SendPartnerEmailAsync(const qayd::model::ShieldConfig& cfg,
-                           const std::string& subject,
+void SendPartnerAlertAsync(const qayd::model::ShieldConfig& cfg,
+                           const std::string& severity,
+                           const std::string& category,
+                           const std::string& title,
                            const std::string& body) {
-    if (!cfg.notifyPartnerOnTamper || !cfg.accountability.emailVerified ||
-        cfg.accountability.partnerEmail.empty()) {
+    if (!cfg.notifyPartnerOnTamper || cfg.accountability.partnerLinkStatus != "active") {
         return;
     }
-    std::thread([cfg, subject, body]() {
-        qayd::smtp::EmailRequest mail;
-        mail.smtpHost = cfg.accountability.smtpHost;
-        mail.smtpPort = cfg.accountability.smtpPort;
-        mail.username = cfg.accountability.smtpUsername;
-        mail.password = qayd::crypto::DpapiUnprotectString(cfg.accountability.smtpPasswordEncB64);
-        mail.useTls = cfg.accountability.smtpUseTls;
-        mail.fromEmail = cfg.accountability.smtpUsername;
-        mail.toEmail = cfg.accountability.partnerEmail;
-        mail.subjectUtf8 = subject;
-        mail.bodyUtf8 = body;
-        qayd::smtp::SendEmail(mail);
-    }).detach();
+    if (g_partnerSyncPtr) {
+        g_partnerSyncPtr->EnqueueAlert(severity, category, title, body);
+    }
 }
 
 void HandleEventAndPartnerAlert(const std::string& source,
@@ -110,8 +102,7 @@ void HandleEventAndPartnerAlert(const std::string& source,
         std::lock_guard lk(g_cfgMu);
         cfg = g_config;
     }
-    if (!cfg.notifyPartnerOnTamper || !cfg.accountability.emailVerified ||
-        cfg.accountability.partnerEmail.empty()) {
+    if (!cfg.notifyPartnerOnTamper || cfg.accountability.partnerLinkStatus != "active") {
         return;
     }
 
@@ -123,11 +114,9 @@ void HandleEventAndPartnerAlert(const std::string& source,
         if (prev == 0 || (nowTick - prev) >= 300000ULL) {
             g_lastTamperEmailTickMs.store(nowTick);
             std::string body =
-                "السلام عليكم،\n\n"
-                "رصد برنامج قَيد محاولة للعبث بالحماية أو إيقاف الخدمة على الجهاز (" +
-                cfg.accountability.deviceId + ") وتم إحباطها تلقائياً.\n"
-                "التفاصيل: " + reason + " — " + detail + "\n";
-            SendPartnerEmailAsync(cfg, "قَيد (Qayd) — تنبيه محاولة عبث بالحماية", body);
+                "رصد برنامج قَيد محاولة للعبث بالحماية أو إيقاف الخدمة وتم إحباطها تلقائياً.\n"
+                "التفاصيل: " + reason + " — " + detail;
+            SendPartnerAlertAsync(cfg, "critical", "tamper", "تنبيه محاولة عبث بالحماية", body);
         }
         return;
     }
@@ -171,17 +160,14 @@ void HandleEventAndPartnerAlert(const std::string& source,
 
     if (!snapshot.empty()) {
         std::string body =
-            "السلام عليكم،\n\n"
             "رصد برنامج قَيد (" + std::to_string(snapshot.size()) +
-            ") مخالفات خلال أقل من دقيقتين على الجهاز (" +
-            cfg.accountability.deviceId + "):\n\n";
+            ") مخالفات خلال أقل من دقيقتين:\n";
         for (size_t i = 0; i < snapshot.size(); ++i) {
             body += std::to_string(i + 1) + ". " + snapshot[i].reason;
             if (!snapshot[i].detail.empty()) body += " — " + snapshot[i].detail;
             body += "\n";
         }
-        body += "\nيمكنك التواصل مع صاحب الجهاز للاطمئنان ومساندته.\n";
-        SendPartnerEmailAsync(cfg, "قَيد (Qayd) — تنبيه رصد 3 مخالفات خلال دقيقتين", body);
+        SendPartnerAlertAsync(cfg, "warning", "violations", "رصد 3 مخالفات خلال دقيقتين", body);
     }
 }
 
@@ -344,7 +330,11 @@ qayd::json::Object BuildStatus() {
     st["deviceId"] = cfg.accountability.deviceId;
     st["accountabilityMode"] = cfg.accountability.mode;
     st["partnerPinSet"] = !cfg.accountability.partnerPinHashHex.empty();
-    st["partnerEmailSet"] = !cfg.accountability.partnerEmail.empty();
+    st["partnerLinkStatus"] = cfg.accountability.partnerLinkStatus;
+    st["partnerAccountSet"] = !cfg.accountability.deviceTokenEncB64.empty();
+    st["partnerSyncOnline"] = g_partnerSyncPtr ? g_partnerSyncPtr->IsOnline() : false;
+    st["partnerSyncAgeSec"] = g_partnerSyncPtr ? g_partnerSyncPtr->LastSyncAgeSec() : static_cast<int64_t>(-1);
+    st["supabaseConfigured"] = qayd::supabase_cfg::IsSupabaseConfigured();
     st["recoveryCodeSet"] = !cfg.accountability.recoveryCodeHashHex.empty();
     st["partnerName"] = cfg.accountability.partnerName;
     uint64_t nowEp = qayd::accountability::AccountabilityManager::NowEpochSec();
@@ -439,7 +429,7 @@ qayd::json::Object BuildSafeDiagnostics() {
     bool partnerConfigured = false;
     if (cfg.accountability.mode == "time_delay") partnerConfigured = true;
     else if (cfg.accountability.mode == "partner_pin") partnerConfigured = !cfg.accountability.partnerPinHashHex.empty();
-    else partnerConfigured = (!cfg.accountability.partnerEmail.empty() && cfg.accountability.emailVerified);
+    else partnerConfigured = (cfg.accountability.partnerLinkStatus == "active" && cfg.accountability.partnerSignPubKeyHex.size() == 128);
 
     qayd::json::Object d;
     d["appVersion"] = qayd::version::kQaydVersion;
@@ -464,6 +454,9 @@ qayd::json::Object BuildSafeDiagnostics() {
     d["blockNewApps"] = cfg.blockNewApps;
     d["accountabilityMode"] = cfg.accountability.mode;
     d["partnerConfigured"] = partnerConfigured;
+    d["partnerLinkStatus"] = cfg.accountability.partnerLinkStatus;
+    d["partnerSyncOnline"] = g_partnerSyncPtr ? g_partnerSyncPtr->IsOnline() : false;
+    d["supabaseConfigured"] = qayd::supabase_cfg::IsSupabaseConfigured();
     d["recoveryCodeSet"] = !cfg.accountability.recoveryCodeHashHex.empty();
     return d;
 }
@@ -525,6 +518,10 @@ void RunCoreLoop(bool isService) {
 
     ApplyConfig(GetConfigCopy(), false);
 
+    qayd::partner_sync::PartnerSyncManager partnerSync(
+        g_accMgr, g_eventLog, GetConfigCopy, ApplyConfig);
+    g_partnerSyncPtr = &partnerSync;
+
     qayd::ipc::PipeServer pipeServer(
         g_accMgr,
         g_eventLog,
@@ -539,7 +536,12 @@ void RunCoreLoop(bool isService) {
         HandleEventAndPartnerAlert,
         &g_updater,
         BuildSafeDiagnostics);
+    pipeServer.SetPartnerSync(&partnerSync);
+    partnerSync.SetApprovedExecutor([&pipeServer](const qayd::accountability::PendingChallenge& ch, std::string& outErr) {
+        return pipeServer.ExecuteApprovedRemoteChallenge(ch, outErr);
+    });
     g_pipeServerPtr = &pipeServer;
+    partnerSync.Start();
     pipeServer.Start();
 
     // Background blocklist bootstrap: auto-download full ~60k adult hosts list if only starter 22 exist
@@ -631,6 +633,8 @@ void RunCoreLoop(bool isService) {
     }
 
     pipeServer.Stop();
+    partnerSync.Stop();
+    g_partnerSyncPtr = nullptr;
     g_httpServer.Stop();
     g_dnsProxy.Stop();
 }

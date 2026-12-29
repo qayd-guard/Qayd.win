@@ -11,7 +11,7 @@ Write-Host "[1/4] Building QaydService.exe (C++20 Native SYSTEM Service)..."
 g++ -std=c++20 -O2 -municode -static `
     (Join-Path $root "native\service\main.cpp") `
     -o (Join-Path $dist "QaydService.exe") `
-    -lws2_32 -lcrypt32 -lbcrypt -lsecur32 -ladvapi32 -lwinhttp
+    -lws2_32 -lcrypt32 -lbcrypt -ladvapi32 -lwinhttp
 if ($LASTEXITCODE -ne 0) { throw "QaydService build failed" }
 
 Write-Host "[2/4] Building QaydGuard.exe (C++20 Dual Watchdog)..."

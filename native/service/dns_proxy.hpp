@@ -9,6 +9,7 @@
 #include <windows.h>
 
 #include "../common/config_model.hpp"
+#include "../common/supabase_config.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -216,6 +217,8 @@ private:
         if (!cfg.protectionEnabled) return false;
         std::string cur = model::NormalizeHost(qname);
         if (cur.empty()) return false;
+        // Never block Qayd's own Supabase approval relay host (prevents self-DoS!)
+        if (supabase_cfg::IsProtectedCloudHost(cur)) return false;
 
         // Check domain + every parent suffix against O(1) hash set
         std::string probe = cur;

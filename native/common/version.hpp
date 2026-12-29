@@ -8,9 +8,9 @@ namespace qayd::version {
 
 inline constexpr char kQaydVersion[] = "2.9.1";
 inline constexpr wchar_t kQaydVersionW[] = L"2.9.1";
-inline constexpr char kGitHubRepo[] = "altarbiwi/qayd";
-inline constexpr wchar_t kGitHubLatestApiPath[] = L"/repos/altarbiwi/qayd/releases/latest";
-inline constexpr char kAllowedDownloadPrefix[] = "https://github.com/altarbiwi/qayd/releases/download/";
+inline constexpr char kGitHubRepo[] = "qayd-guard/Qayd.win";
+inline constexpr wchar_t kGitHubLatestApiPath[] = L"/repos/qayd-guard/Qayd.win/releases/latest";
+inline constexpr char kAllowedDownloadPrefix[] = "https://github.com/qayd-guard/Qayd.win/releases/download/";
 
 inline std::tuple<int, int, int> ParseSemVer(std::string v) {
     while (!v.empty() && (v.front() == ' ' || v.front() == '\t' || v.front() == 'v' || v.front() == 'V')) {

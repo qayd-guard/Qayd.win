@@ -28,13 +28,13 @@ public sealed class FocusScheduleDto
 
 public sealed class AccountabilityConfigDto
 {
-    [JsonPropertyName("mode")] public string Mode { get; set; } = "email";
-    [JsonPropertyName("partnerEmail")] public string PartnerEmail { get; set; } = "";
-    [JsonPropertyName("smtpHost")] public string SmtpHost { get; set; } = "smtp.gmail.com";
-    [JsonPropertyName("smtpPort")] public int SmtpPort { get; set; } = 587;
-    [JsonPropertyName("smtpUsername")] public string SmtpUsername { get; set; } = "";
-    [JsonPropertyName("smtpPasswordEncB64")] public string SmtpPasswordEncB64 { get; set; } = "";
-    [JsonPropertyName("smtpUseTls")] public bool SmtpUseTls { get; set; } = true;
+    [JsonPropertyName("mode")] public string Mode { get; set; } = "mobile_app";
+    [JsonPropertyName("partnerName")] public string PartnerName { get; set; } = "";
+    [JsonPropertyName("ownerAccountEmail")] public string OwnerAccountEmail { get; set; } = "";
+    [JsonPropertyName("partnerAccountEmail")] public string PartnerAccountEmail { get; set; } = "";
+    [JsonPropertyName("partnerLinkId")] public string PartnerLinkId { get; set; } = "";
+    [JsonPropertyName("partnerLinkStatus")] public string PartnerLinkStatus { get; set; } = "none";
+    [JsonPropertyName("partnerKeyId")] public string PartnerKeyId { get; set; } = "";
     [JsonPropertyName("timeDelayMinutes")] public int TimeDelayMinutes { get; set; } = 1440;
     [JsonPropertyName("deviceId")] public string DeviceId { get; set; } = "";
     [JsonPropertyName("partnerSecretEncB64")] public string PartnerSecretEncB64 { get; set; } = "";

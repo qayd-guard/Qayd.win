@@ -108,7 +108,7 @@ public:
         // 1. Fetch latest release metadata from hardcoded official GitHub Releases API
         std::string apiJson;
         std::string err;
-        if (!HttpsGetMemory(L"https://api.github.com/repos/altarbiwi/qayd/releases/latest",
+        if (!HttpsGetMemory(std::wstring(L"https://api.github.com") + version::kGitHubLatestApiPath,
                             kMaxManifestBytes, apiJson, err, true)) {
             next.stage = "error";
             next.error = "تعذّر الاتصال بخادم التحديثات على GitHub: " + err;
