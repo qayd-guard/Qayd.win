@@ -1011,8 +1011,16 @@
       document.getElementById("lblPendingPartnerEmail").textContent = acc.partnerAccountEmail || "";
       document.getElementById("lblActivePartnerInfo").textContent =
         `الشريك: ${acc.partnerName ? acc.partnerName + " — " : ""}${acc.partnerAccountEmail || ""}`;
+      const accountLocked = (linkStatus === "active") || (locked && activeMode === "mobile_app");
       document.getElementById("activateMobileModeBtn").classList.toggle("hidden", activeMode === "mobile_app" && !unlockedMode);
-      document.getElementById("authLogoutBtn").disabled = (locked && activeMode === "mobile_app");
+      const logoutBtn = document.getElementById("authLogoutBtn");
+      logoutBtn.disabled = accountLocked;
+      logoutBtn.classList.toggle("hidden", accountLocked);
+      document.getElementById("authLogoutLockHint").classList.toggle("hidden", !accountLocked);
+      if (linkStatus !== "pending") {
+        const warnEl = document.getElementById("inviteNoAccountWarn");
+        if (warnEl) { warnEl.textContent = ""; warnEl.classList.add("hidden"); }
+      }
     }
 
     renderPendingList();
@@ -1389,6 +1397,11 @@
   }
 
   function openAuthOverlay() {
+    const acc = state.cfg?.accountability || {};
+    if (acc.partnerLinkStatus === "active") {
+      toast("لا يمكن تغيير الحساب أثناء ارتباط الجهاز بشريك الأمان — اطلب فك الارتباط أولاً.", "warn");
+      return;
+    }
     setAuthError("");
     showAuthStep("form");
     document.getElementById("inpAuthPass").value = "";
@@ -1491,7 +1504,21 @@
     const r = await pipeCall({ cmd: "SEND_PARTNER_INVITE", partnerEmail, partnerName });
     if (r && r.ok && r.config) {
       applyServerConfig(r.config);
-      toast("تم إرسال دعوة الربط — اطلب من الشريك قبولها من تطبيق قَيد ✓", "ok");
+      const warnEl = document.getElementById("inviteNoAccountWarn");
+      if (r.partnerAccountExists === false) {
+        const warnMsg = r.warning || "تنبيه: لا يوجد حساب قَيد مسجّل بهذا البريد حتى الآن — تأكد من صحة الإملاء أو أن الشريك أنشأ حسابه.";
+        if (warnEl) {
+          warnEl.textContent = warnMsg;
+          warnEl.classList.remove("hidden");
+        }
+        toast(warnMsg, "warn");
+      } else {
+        if (warnEl) {
+          warnEl.textContent = "";
+          warnEl.classList.add("hidden");
+        }
+        toast("تم إرسال دعوة الربط — اطلب من الشريك قبولها من تطبيق قَيد ✓", "ok");
+      }
     } else {
       toast(r?.error || "تعذّر إرسال الدعوة.", "err");
     }

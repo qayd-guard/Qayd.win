@@ -245,18 +245,16 @@ private:
         return model::ToLowerAscii(std::move(s));
     }
 
+    static bool IsActiveMobilePartnerLink(const model::ShieldConfig& curCfg) {
+        return model::IsActiveMobilePartnerLink(curCfg);
+    }
+
     static bool IsStrictAccountabilityConfigured(const model::ShieldConfig& curCfg) {
-        if (!curCfg.strictTamperLock || curCfg.accountability.mode == "none") return false;
-        if (curCfg.accountability.mode == "time_delay") return true;
-        if (curCfg.accountability.mode == "partner_pin") {
-            return !curCfg.accountability.partnerPinHashHex.empty();
-        }
-        if (curCfg.accountability.mode == "mobile_app") {
-            return curCfg.accountability.partnerLinkStatus == "active" &&
-                   !curCfg.accountability.partnerLinkId.empty() &&
-                   curCfg.accountability.partnerSignPubKeyHex.size() == 128;
-        }
-        return false;
+        return model::IsStrictAccountabilityConfigured(curCfg);
+    }
+
+    static bool IsAccountLockedByPartner(const model::ShieldConfig& curCfg) {
+        return model::IsAccountLockedByPartner(curCfg);
     }
 
     static bool IsOnlyTighteningChange(const model::ShieldConfig& oldCfg, const model::ShieldConfig& newCfg) {
@@ -765,10 +763,11 @@ private:
                 SecureZeroMemory(password.data(), password.size());
                 return "{\"ok\":false,\"error\":\"أدخل بريداً صحيحاً وكلمة مرور من 6 خانات على الأقل.\"}";
             }
-            if (IsStrictAccountabilityConfigured(cfg) && cfg.accountability.mode == "mobile_app" &&
-                !IsModeSwitchUnlockedFor("mobile_app")) {
+            if (cfg.accountability.partnerLinkStatus == "active" ||
+                (IsStrictAccountabilityConfigured(cfg) && cfg.accountability.mode == "mobile_app" &&
+                 !IsModeSwitchUnlockedFor("mobile_app"))) {
                 SecureZeroMemory(password.data(), password.size());
-                return "{\"ok\":false,\"error\":\"لا يمكن تغيير الحساب أثناء تفعيل قفل شريك الأمان.\"}";
+                return "{\"ok\":false,\"error\":\"لا يمكن تغيير الحساب أثناء ارتباط هذا الجهاز بشريك الأمان — اطلب فك الارتباط أولاً.\"}";
             }
             auto authRes = (cmd == "AUTH_SIGNUP")
                                ? cloud::AuthSignUp(email, password, displayName)
@@ -806,8 +805,12 @@ private:
 
         if (cmd == "AUTH_LOGOUT") {
             auto cfg = getCfg_();
-            if (IsStrictAccountabilityConfigured(cfg) && cfg.accountability.mode == "mobile_app") {
-                return "{\"ok\":false,\"error\":\"لا يمكن تسجيل الخروج أثناء قفل شريك الأمان — اطلب فك الارتباط أولاً أو استخدم رمز الطوارئ.\"}";
+            if (IsAccountLockedByPartner(cfg)) {
+                return "{\"ok\":false,\"error\":\"لا يمكن تسجيل الخروج أثناء ارتباط هذا الجهاز بشريك الأمان — اطلب فك الارتباط أولاً أو استخدم رمز الطوارئ.\"}";
+            }
+            if (cfg.accountability.partnerLinkStatus == "pending" && partnerSync_) {
+                std::string dummyErr;
+                partnerSync_->CancelPendingInvite(cfg, dummyErr);
             }
             cfg.accountability.ownerAccountEmail.clear();
             cfg.accountability.deviceTokenEncB64.clear();
@@ -827,6 +830,9 @@ private:
         if (cmd == "SEND_PARTNER_INVITE") {
             auto cfg = getCfg_();
             if (!partnerSync_) return "{\"ok\":false,\"error\":\"خدمة المزامنة غير متاحة.\"}";
+            if (cfg.accountability.partnerLinkStatus == "active") {
+                return "{\"ok\":false,\"error\":\"هذا الجهاز مرتبط بشريك أمان نشط بالفعل — اطلب فك الارتباط أولاً.\"}";
+            }
             bool lockedOther = IsStrictAccountabilityConfigured(cfg) && !IsModeSwitchUnlockedFor("mobile_app");
             if (lockedOther) {
                 return "{\"ok\":false,\"error\":\"القفل مفعّل حالياً — اطلب فك الارتباط أو التبديل من شريك الأمان الحالي أولاً.\"}";
@@ -834,7 +840,9 @@ private:
             std::string pEmail = NormalizeEmail(req.Get("partnerEmail").AsString());
             std::string pName = req.Get("partnerName").AsString();
             std::string err;
-            if (!partnerSync_->SendPartnerInvite(pEmail, pName, cfg, err)) {
+            bool partnerAccountExists = true;
+            std::string warning;
+            if (!partnerSync_->SendPartnerInvite(pEmail, pName, cfg, err, &partnerAccountExists, &warning)) {
                 json::Object resp;
                 resp["ok"] = false;
                 resp["error"] = err;
@@ -843,6 +851,8 @@ private:
             updateCfg_(cfg, true);
             json::Object resp;
             resp["ok"] = true;
+            resp["partnerAccountExists"] = partnerAccountExists;
+            resp["warning"] = warning;
             resp["config"] = MaskConfigForUi(cfg);
             return json::Dump(json::Value(std::move(resp)), 0);
         }

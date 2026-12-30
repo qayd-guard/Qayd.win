@@ -124,7 +124,11 @@ public:
     bool SendPartnerInvite(const std::string& partnerEmail,
                            const std::string& partnerName,
                            model::ShieldConfig& ioCfg,
-                           std::string& outError) {
+                           std::string& outError,
+                           bool* outPartnerAccountExists = nullptr,
+                           std::string* outWarning = nullptr) {
+        if (outPartnerAccountExists) *outPartnerAccountExists = true;
+        if (outWarning) outWarning->clear();
         std::string devToken = UnprotectDeviceToken(ioCfg);
         if (devToken.empty()) {
             outError = "سجّل الدخول بحسابك أولاً قبل إرسال دعوة الربط.";
@@ -150,6 +154,12 @@ public:
         ioCfg.accountability.partnerLinkStatus = "pending";
         ioCfg.accountability.partnerAccountEmail = doc.Get("partnerEmail").AsString(partnerEmail);
         ioCfg.accountability.partnerName = partnerName;
+        if (outPartnerAccountExists) {
+            *outPartnerAccountExists = doc.Get("partnerAccountExists").AsBool(true);
+        }
+        if (outWarning) {
+            *outWarning = doc.Get("warning").AsString();
+        }
         WakeNow();
         return true;
     }
@@ -350,13 +360,19 @@ public:
                     updatedCfg.accountability.partnerLinkId != newLinkId ||
                     updatedCfg.accountability.partnerSignPubKeyHex != newPub ||
                     updatedCfg.accountability.partnerKeyId != newKeyId ||
-                    updatedCfg.accountability.partnerAccountEmail != newEmail) {
+                    updatedCfg.accountability.partnerAccountEmail != newEmail ||
+                    (updatedCfg.accountability.mode == "mobile_app" &&
+                     (!updatedCfg.protectionEnabled || !updatedCfg.strictTamperLock))) {
                     updatedCfg.accountability.partnerLinkStatus = "active";
                     updatedCfg.accountability.partnerLinkId = newLinkId;
                     updatedCfg.accountability.partnerAccountEmail = newEmail;
                     if (!newName.empty()) updatedCfg.accountability.partnerName = newName;
                     updatedCfg.accountability.partnerSignPubKeyHex = newPub;
                     updatedCfg.accountability.partnerKeyId = newKeyId;
+                    if (updatedCfg.accountability.mode == "mobile_app") {
+                        updatedCfg.protectionEnabled = true;
+                        updatedCfg.strictTamperLock = true;
+                    }
                     needConfigSave = true;
                 }
             } else if (newStatus == "revoked" || newStatus == "rejected" || newStatus == "expired") {

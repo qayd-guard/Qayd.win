@@ -224,6 +224,29 @@ int main() {
     assert(HostMatchesPattern("m.badsite.org", "https://www.badsite.org/foo"));
     assert(!HostMatchesPattern("notbadsite.org", "badsite.org"));
 
+    // 11. Partner account lock blocks logout/switch while linked (even if strictTamperLock is false)
+    ShieldConfig acctLockCfg;
+    acctLockCfg.strictTamperLock = false;
+    acctLockCfg.accountability.mode = "mobile_app";
+    acctLockCfg.accountability.partnerLinkStatus = "pending";
+    acctLockCfg.accountability.partnerLinkId = "link-pending";
+    assert(!IsAccountLockedByPartner(acctLockCfg));
+    assert(!IsStrictAccountabilityConfigured(acctLockCfg));
+
+    acctLockCfg.accountability.partnerLinkStatus = "active";
+    acctLockCfg.accountability.partnerLinkId = "link-active";
+    acctLockCfg.accountability.partnerSignPubKeyHex = std::string(128, 'a');
+    assert(IsAccountLockedByPartner(acctLockCfg));
+    assert(IsStrictAccountabilityConfigured(acctLockCfg));
+
+    acctLockCfg.accountability.partnerLinkStatus = "active";
+    acctLockCfg.accountability.partnerSignPubKeyHex.clear();
+    assert(IsAccountLockedByPartner(acctLockCfg));
+
+    acctLockCfg.accountability.partnerLinkStatus = "none";
+    acctLockCfg.accountability.partnerLinkId.clear();
+    assert(!IsAccountLockedByPartner(acctLockCfg));
+
     std::cout << "ALL CORE TESTS PASSED!\n";
     return 0;
 }

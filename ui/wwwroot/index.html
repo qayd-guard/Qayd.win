@@ -547,6 +547,7 @@
             <div class="pending-box" style="margin-bottom:12px;">
               <div><strong>حساب هذا الجهاز:</strong> <span id="lblOwnerEmail" dir="ltr"></span></div>
               <button type="button" class="pill-btn soft sm" id="authLogoutBtn" style="margin-top:8px;">تسجيل الخروج</button>
+              <div id="authLogoutLockHint" class="muted-small hidden" style="margin-top:6px;">لتغيير الحساب أو تسجيل الخروج، اطلب فك الارتباط من شريك الأمان أولاً.</div>
             </div>
 
             <div id="mobileInviteForm">
@@ -568,6 +569,7 @@
 
             <div id="mobileInvitePending" class="pending-box hidden" style="margin-top:10px;">
               <div><strong>بانتظار قبول شريك الأمان:</strong> <span id="lblPendingPartnerEmail" dir="ltr"></span></div>
+              <div id="inviteNoAccountWarn" class="muted-small hidden" style="color:#f59e0b;margin-top:6px;font-weight:600;"></div>
               <p class="muted-small" style="margin-top:6px;">افتح تطبيق قَيد على جوال الشريك واقبل الدعوة. لن تُقفل الإعدادات قبل القبول.</p>
               <div class="inline-actions" style="margin-top:8px;">
                 <button class="pill-btn primary sm" id="syncPendingInviteBtn">تحقق من القبول الآن</button>
@@ -802,6 +804,6 @@
   <!-- Toast Container -->
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="app.js?v=21"></script>
+  <script src="app.js?v=22"></script>
 </body>
 </html>

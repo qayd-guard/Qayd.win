@@ -370,4 +370,28 @@ inline std::string FindKeywordViolation(const std::string& utf8Text,
     return "";
 }
 
+inline bool IsActiveMobilePartnerLink(const ShieldConfig& curCfg) {
+    return curCfg.accountability.partnerLinkStatus == "active" &&
+           !curCfg.accountability.partnerLinkId.empty();
+}
+
+inline bool IsStrictAccountabilityConfigured(const ShieldConfig& curCfg) {
+    if (curCfg.accountability.mode == "mobile_app" &&
+        IsActiveMobilePartnerLink(curCfg) &&
+        curCfg.accountability.partnerSignPubKeyHex.size() == 128) {
+        return true;
+    }
+    if (!curCfg.strictTamperLock || curCfg.accountability.mode == "none") return false;
+    if (curCfg.accountability.mode == "time_delay") return true;
+    if (curCfg.accountability.mode == "partner_pin") {
+        return !curCfg.accountability.partnerPinHashHex.empty();
+    }
+    return false;
+}
+
+inline bool IsAccountLockedByPartner(const ShieldConfig& curCfg) {
+    return curCfg.accountability.partnerLinkStatus == "active" ||
+           (IsStrictAccountabilityConfigured(curCfg) && curCfg.accountability.mode == "mobile_app");
+}
+
 } // namespace qayd::model

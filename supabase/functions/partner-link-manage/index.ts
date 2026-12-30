@@ -93,11 +93,18 @@ Deno.serve(async (req) => {
         });
       }
 
+      const partnerAccountExists = !!partnerProfile?.user_id;
+      const warning = partnerAccountExists
+        ? ""
+        : "تنبيه: لا يوجد حساب قَيد مسجّل بهذا البريد الإلكتروني حتى الآن — تأكد من صحة الإملاء أو أن الشريك أنشأ حسابه.";
+
       return jsonResponse({
         ok: true,
         linkId: link.id,
         status: link.status,
         partnerEmail,
+        partnerAccountExists,
+        warning,
         inviteExpiresAt: expiresAt,
       });
     }
