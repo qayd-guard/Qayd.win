@@ -177,29 +177,37 @@
       const qs = new URLSearchParams(window.location.search);
       const tbm = (qs.get("tbm") || "").toLowerCase();
       const udm = (qs.get("udm") || "").toLowerCase();
+      const ia = (qs.get("ia") || "").toLowerCase();
       const iax = (qs.get("iax") || "").toLowerCase();
+      const qt = (qs.get("t") || "").toLowerCase();
       if ((host.includes("google.") && (
             tbm === "isch" || tbm === "vid" ||
             udm === "2" || udm === "7" || udm === "39" || udm === "36" || udm === "4" ||
-            path === "/imghp" || path === "/videohp" || path.startsWith("/shortvideos"))) ||
-          (host.includes("bing.com") && (path.startsWith("/images/search") || path.startsWith("/videos/search") || path.startsWith("/videos/riverview"))) ||
-          (host.includes("duckduckgo.com") && (iax === "images" || iax === "videos")) ||
-          (host.startsWith("images.search.yahoo.") || host.startsWith("video.search.yahoo.")) ||
+            host.startsWith("images.google.") || host.startsWith("video.google.") || host.startsWith("videos.google.") ||
+            path.startsWith("/imghp") || path.startsWith("/images") ||
+            path.startsWith("/videohp") || path.startsWith("/videos") || path.startsWith("/shortvideos"))) ||
+          (host.includes("bing.com") && (path.startsWith("/images") || path.startsWith("/videos"))) ||
+          (host.includes("duckduckgo.com") && (ia === "images" || ia === "videos" || iax === "images" || iax === "videos")) ||
+          (host.endsWith("search.brave.com") && (path.startsWith("/images") || path.startsWith("/videos") || path.startsWith("/video"))) ||
+          (host.endsWith("ecosia.org") && (path.startsWith("/images") || path.startsWith("/videos"))) ||
+          (host.endsWith("qwant.com") && (qt === "images" || qt === "videos" || path.startsWith("/images") || path.startsWith("/videos"))) ||
+          (host.includes("search.yahoo.") && (host.startsWith("images.search.") || host.startsWith("video.search.") || host.includes(".images.search.") || host.includes(".video.search.") || path.startsWith("/images") || path.startsWith("/video"))) ||
           (host.includes("yandex.") && (path.startsWith("/images") || path.startsWith("/video")))) {
         triggerBlock("blocked_image_video_search", host);
         return;
       }
 
       if (host.includes("google.")) {
-        document.querySelectorAll('a[href*="tbm=isch"], a[href*="tbm=vid"], a[href*="udm=2"], a[href*="udm=7"], a[href*="udm=39"], a[href*="udm=36"]').forEach((el) => {
+        document.querySelectorAll('a[href*="tbm=isch"], a[href*="tbm=vid"], a[href*="udm=2"], a[href*="udm=7"], a[href*="udm=39"], a[href*="udm=36"], a[href*="udm=4"]').forEach((el) => {
           const item = el.closest('div[role="listitem"], [jsname="xBNgKe"]') || el;
           item.style.display = "none";
         });
-        // Also hide tab links by visible label (Arabic/English Images, Videos, Short videos)
+        // Hide tab links by visible label (Arabic/English Images, Videos, Short videos)
         document.querySelectorAll('a[role="link"], div[role="tab"], a').forEach((el) => {
-          const txt = (el.textContent || "").trim();
-          if (txt === "صور" || txt === "Images" || txt === "فيديوهات" || txt === "Videos" ||
-              txt === "فيديوهات قصيرة" || txt === "Short videos") {
+          const txt = (el.textContent || "").trim().toLowerCase();
+          if (txt === "صور" || txt === "الصور" || txt === "images" || txt === "image" ||
+              txt === "فيديو" || txt === "الفيديو" || txt === "فيديوهات" || txt === "الفيديوهات" ||
+              txt === "video" || txt === "videos" || txt === "فيديوهات قصيرة" || txt === "short videos" || txt === "مقاطع فيديو") {
             const href = (el.getAttribute("href") || "").toLowerCase();
             if (href.includes("/search") || href.includes("udm=") || href.includes("tbm=")) {
               const item = el.closest('div[role="listitem"], [role="tab"]') || el;
@@ -257,10 +265,13 @@
     if (blockTelegramSearch && host.includes("web.telegram.org")) {
       const ph = ((target.getAttribute && target.getAttribute("placeholder") || "") + " " +
                   (target.getAttribute && target.getAttribute("aria-label") || "")).toLowerCase();
-      if ((target.classList && target.classList.contains("input-search-input")) ||
+      const clsStr = String(target.className || "").toLowerCase();
+      const inSearchContainer = !!(target.closest && target.closest(".input-search, .search-input, .SearchInput"));
+      if (inSearchContainer || clsStr.includes("input-search") ||
           ph.includes("search") || ph.includes("بحث")) {
         if (rawVal.trim().length > 0) {
           if (hasValueProp) target.value = "";
+          else if (target.isContentEditable) target.textContent = "";
           triggerBlock("blocked_telegram_search", "Telegram Web Search");
           return;
         }

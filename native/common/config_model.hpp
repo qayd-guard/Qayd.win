@@ -111,7 +111,18 @@ inline std::string ToLowerAscii(std::string s) {
 }
 
 inline std::string NormalizeHost(std::string host) {
+    auto isSpace = [](unsigned char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (!host.empty() && isSpace(static_cast<unsigned char>(host.front()))) host.erase(host.begin());
+    while (!host.empty() && isSpace(static_cast<unsigned char>(host.back()))) host.pop_back();
     host = ToLowerAscii(std::move(host));
+    auto schemePos = host.find("://");
+    if (schemePos != std::string::npos) {
+        host.erase(0, schemePos + 3);
+    }
+    auto cutPos = host.find_first_of("/?#: ");
+    if (cutPos != std::string::npos) {
+        host.resize(cutPos);
+    }
     if (host.rfind("www.", 0) == 0) {
         host.erase(0, 4);
     }

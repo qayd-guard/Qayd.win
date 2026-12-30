@@ -106,6 +106,57 @@ async function notifyTabsRulesUpdated() {
   } catch {}
 }
 
+async function syncDynamicBlockRules() {
+  if (!chrome.declarativeNetRequest || typeof chrome.declarativeNetRequest.updateDynamicRules !== "function") {
+    return;
+  }
+  try {
+    const existing = await chrome.declarativeNetRequest.getDynamicRules();
+    const removeRuleIds = existing.map((r) => r.id);
+    const addRules = [];
+
+    if (cachedRules.enabled !== false) {
+      const domainSet = new Set();
+      for (const raw of (cachedRules.blockedDomains || [])) {
+        const d = String(raw || "").trim().toLowerCase()
+          .replace(/^https?:\/\//, "")
+          .replace(/^www\./, "")
+          .split("/")[0].split("?")[0].split("#")[0].split(":")[0]
+          .replace(/\.+$/, "");
+        if (d && d.includes(".")) domainSet.add(d);
+      }
+      if (cachedRules.blockTikTok) {
+        ["tiktok.com", "tiktokv.com", "tiktokcdn.com"].forEach((d) => domainSet.add(d));
+      }
+
+      const quote = cachedRules.motivationalMessage || "";
+      let nextId = 1;
+      for (const dom of domainSet) {
+        if (nextId > 4500) break;
+        const reason = (cachedRules.blockTikTok && (dom === "tiktok.com" || dom.endsWith(".tiktok.com")))
+          ? "blocked_tiktok" : "blocked_domain";
+        const redirectUrl = chrome.runtime.getURL(
+          `blocked.html?reason=${encodeURIComponent(reason)}&detail=${encodeURIComponent(dom)}&quote=${encodeURIComponent(quote)}`
+        );
+        const action = (cachedRules.showBlockScreen === false)
+          ? { type: "block" }
+          : { type: "redirect", redirect: { url: redirectUrl } };
+        addRules.push({
+          id: nextId++,
+          priority: 1,
+          action,
+          condition: {
+            urlFilter: `||${dom}^`,
+            resourceTypes: ["main_frame"]
+          }
+        });
+      }
+    }
+
+    await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds, addRules });
+  } catch {}
+}
+
 async function syncRulesFromService() {
   try {
     const { headers, browser } = await buildExtHeaders();
@@ -122,11 +173,20 @@ async function syncRulesFromService() {
       const sig = JSON.stringify({
         e: cachedRules.enabled,
         k: cachedRules.globalKeywords,
-        d: cachedRules.domainExceptions
+        d: cachedRules.domainExceptions,
+        b: cachedRules.blockedDomains,
+        t: cachedRules.blockTikTok,
+        iv: cachedRules.blockImageVideoSearch,
+        s: cachedRules.blockYouTubeShorts,
+        r: cachedRules.blockInstagramReels,
+        w: cachedRules.blockWhatsAppChannels,
+        tg: cachedRules.blockTelegramSearch,
+        sb: cachedRules.showBlockScreen
       });
       if (sig !== lastRulesSignature) {
         const hadPrev = lastRulesSignature !== "";
         lastRulesSignature = sig;
+        await syncDynamicBlockRules();
         if (hadPrev) notifyTabsRulesUpdated();
       }
     }
@@ -150,8 +210,12 @@ function normalizeHost(urlStr) {
 
 function hostMatches(host, pattern) {
   if (!host || !pattern) return false;
-  const p = pattern.toLowerCase().replace(/^www\./, "");
-  return host === p || host.endsWith("." + p);
+  const p = String(pattern).trim().toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/^www\./, "")
+    .split("/")[0].split("?")[0].split("#")[0].split(":")[0]
+    .replace(/\.+$/, "");
+  return !!p && (host === p || host.endsWith("." + p));
 }
 
 function getEffectiveKeywordsForHost(host) {
@@ -211,23 +275,30 @@ function checkUrlViolation(urlStr) {
     return { reason: "blocked_tiktok", detail: "TikTok" };
   }
 
-  // 0b. Image & Video Search tabs across Google/Bing/DuckDuckGo/Yahoo/Yandex
+  // 0b. Image & Video Search tabs across Google/Bing/DuckDuckGo/Brave/Ecosia/Qwant/Yahoo/Yandex
   if (cachedRules.blockImageVideoSearch) {
     try {
       const u = new URL(urlStr);
       const q = u.searchParams;
       const tbm = (q.get("tbm") || "").toLowerCase();
       const udm = (q.get("udm") || "").toLowerCase();
+      const ia = (q.get("ia") || "").toLowerCase();
       const iax = (q.get("iax") || "").toLowerCase();
+      const qt = (q.get("t") || "").toLowerCase();
       if ((host.includes("google.") && (
             tbm === "isch" || tbm === "vid" ||
             udm === "2" || udm === "7" || udm === "39" || udm === "36" || udm === "4" ||
-            pathLower === "/imghp" || pathLower === "/videohp" || pathLower.startsWith("/shortvideos"))) ||
-          (host.includes("bing.com") && (pathLower.startsWith("/images/search") || pathLower.startsWith("/videos/search") || pathLower.startsWith("/videos/riverview"))) ||
-          (host.includes("duckduckgo.com") && (iax === "images" || iax === "videos")) ||
-          ((host.startsWith("images.search.yahoo.") || host.startsWith("video.search.yahoo."))) ||
+            host.startsWith("images.google.") || host.startsWith("video.google.") || host.startsWith("videos.google.") ||
+            pathLower.startsWith("/imghp") || pathLower.startsWith("/images") ||
+            pathLower.startsWith("/videohp") || pathLower.startsWith("/videos") || pathLower.startsWith("/shortvideos"))) ||
+          (host.includes("bing.com") && (pathLower.startsWith("/images") || pathLower.startsWith("/videos"))) ||
+          (host.includes("duckduckgo.com") && (ia === "images" || ia === "videos" || iax === "images" || iax === "videos")) ||
+          (host.endsWith("search.brave.com") && (pathLower.startsWith("/images") || pathLower.startsWith("/videos") || pathLower.startsWith("/video"))) ||
+          (host.endsWith("ecosia.org") && (pathLower.startsWith("/images") || pathLower.startsWith("/videos"))) ||
+          (host.endsWith("qwant.com") && (qt === "images" || qt === "videos" || pathLower.startsWith("/images") || pathLower.startsWith("/videos"))) ||
+          (host.includes("search.yahoo.") && (host.startsWith("images.search.") || host.startsWith("video.search.") || host.includes(".images.search.") || host.includes(".video.search.") || pathLower.startsWith("/images") || pathLower.startsWith("/video"))) ||
           (host.includes("yandex.") && (pathLower.startsWith("/images") || pathLower.startsWith("/video")))) {
-        return { reason: "blocked_image_video_search", detail: host };
+        return { reason: "blocked_image_video_search", detail: host, backUrl: stripImageVideoSearchUrl(urlStr) };
       }
     } catch {}
   }
@@ -265,7 +336,55 @@ function checkUrlViolation(urlStr) {
   return null;
 }
 
-async function blockTab(tabId, reason, detail, originalUrl) {
+function stripImageVideoSearchUrl(urlStr) {
+  try {
+    const u = new URL(urlStr);
+    const host = u.hostname.toLowerCase();
+    const keepParams = new URLSearchParams(u.search);
+    if (host.includes("google.")) {
+      const targetHost = host.replace(/^images\./, "").replace(/^videos\./, "").replace(/^video\./, "");
+      ["tbm", "udm", "tbs", "sclient", "bih", "biw"].forEach((k) => keepParams.delete(k));
+      keepParams.set("safe", "active");
+      return keepParams.has("q") ? `https://${targetHost}/search?${keepParams.toString()}` : `https://${targetHost}/?safe=active`;
+    }
+    if (host.endsWith("bing.com")) {
+      ["form", "qpvt", "first"].forEach((k) => keepParams.delete(k));
+      keepParams.set("adlt", "strict");
+      return keepParams.has("q") ? `https://www.bing.com/search?${keepParams.toString()}` : "https://www.bing.com/?adlt=strict";
+    }
+    if (host.endsWith("duckduckgo.com")) {
+      keepParams.delete("ia");
+      keepParams.delete("iax");
+      keepParams.set("kp", "1");
+      return keepParams.has("q") ? `https://duckduckgo.com/?${keepParams.toString()}` : "https://duckduckgo.com/?kp=1";
+    }
+    if (host.endsWith("search.brave.com")) {
+      return keepParams.has("q") ? `https://safe.search.brave.com/search?${keepParams.toString()}` : "https://safe.search.brave.com/";
+    }
+    if (host.endsWith("ecosia.org")) {
+      keepParams.set("sfs", "true");
+      return keepParams.has("q") ? `https://www.ecosia.org/search?${keepParams.toString()}` : "https://www.ecosia.org/?sfs=true";
+    }
+    if (host.endsWith("qwant.com")) {
+      keepParams.delete("t");
+      keepParams.set("s", "2");
+      return keepParams.has("q") ? `https://www.qwant.com/?${keepParams.toString()}` : "https://www.qwant.com/?s=2";
+    }
+    if (host.includes("search.yahoo.")) {
+      const targetHost = host.replace("images.search.", "search.").replace("video.search.", "search.");
+      keepParams.set("vm", "r");
+      return keepParams.has("p") ? `https://${targetHost}/search?${keepParams.toString()}` : `https://${targetHost}/?vm=r`;
+    }
+    if (host.includes("yandex.")) {
+      keepParams.delete("rpt");
+      keepParams.set("family", "yes");
+      return keepParams.has("text") ? `https://${host}/search/?${keepParams.toString()}` : `https://${host}/?family=yes`;
+    }
+  } catch {}
+  return "https://www.google.com/?safe=active";
+}
+
+async function blockTab(tabId, reason, detail, originalUrl, backUrl = "") {
   // Always notify local service for event log
   try {
     const { headers } = await buildExtHeaders({ "Content-Type": "application/json" });
@@ -276,19 +395,26 @@ async function blockTab(tabId, reason, detail, originalUrl) {
     });
   } catch {}
 
+  const safeBack = backUrl || (reason === "blocked_image_video_search" ? stripImageVideoSearchUrl(originalUrl) : "");
+
   // Silent close mode when showBlockScreen is OFF (user-controlled without partner approval!)
   if (cachedRules.showBlockScreen === false) {
     try {
-      await chrome.tabs.remove(tabId);
+      if (safeBack) {
+        await chrome.tabs.update(tabId, { url: safeBack });
+      } else {
+        await chrome.tabs.remove(tabId);
+      }
     } catch {
-      try { await chrome.tabs.update(tabId, { url: "about:blank" }); } catch {}
+      try { await chrome.tabs.update(tabId, { url: safeBack || "about:blank" }); } catch {}
     }
     return;
   }
 
   const quote = cachedRules.motivationalMessage || "";
+  const extraBack = safeBack ? `&backUrl=${encodeURIComponent(safeBack)}` : "";
   const blockUrl = chrome.runtime.getURL(
-    `blocked.html?reason=${encodeURIComponent(reason)}&detail=${encodeURIComponent(detail || "")}&quote=${encodeURIComponent(quote)}`
+    `blocked.html?reason=${encodeURIComponent(reason)}&detail=${encodeURIComponent(detail || "")}&quote=${encodeURIComponent(quote)}${extraBack}`
   );
   try {
     await chrome.tabs.update(tabId, { url: blockUrl });
@@ -299,7 +425,7 @@ chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
   if (details.frameId !== 0) return;
   const violation = checkUrlViolation(details.url);
   if (violation) {
-    await blockTab(details.tabId, violation.reason, violation.detail, details.url);
+    await blockTab(details.tabId, violation.reason, violation.detail, details.url, violation.backUrl || "");
   }
 });
 
@@ -308,7 +434,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (targetUrl) {
     const violation = checkUrlViolation(targetUrl);
     if (violation) {
-      await blockTab(tabId, violation.reason, violation.detail, targetUrl);
+      await blockTab(tabId, violation.reason, violation.detail, targetUrl, violation.backUrl || "");
       return;
     }
   }
@@ -345,7 +471,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "REPORT_DOM_VIOLATION" && sender.tab) {
-    blockTab(sender.tab.id, msg.reason || "blocked_keyword_content", msg.detail || "", sender.tab.url || "");
+    blockTab(
+      sender.tab.id,
+      msg.reason || "blocked_keyword_content",
+      msg.detail || "",
+      sender.tab.url || "",
+      msg.backUrl || ""
+    );
   }
 });
 

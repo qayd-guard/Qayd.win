@@ -9,12 +9,17 @@
     youtube_safe_search: "البحث الآمن في يوتيوب (كلمة محظورة)",
     blocked_shorts: "تم حظر YouTube Shorts",
     blocked_reels: "تم حظر Instagram Reels",
-    blocked_tiktok: "تم حظر TikTok"
+    blocked_tiktok: "تم حظر TikTok",
+    blocked_image_video_search: "تم حظر البحث عن الصور والفيديوهات",
+    blocked_whatsapp_channels: "تم حظر قنوات واتساب",
+    blocked_telegram_search: "تم حظر البحث العام في تيليجرام"
   };
 
   const reason = params.get("reason") || "";
   const detail = params.get("detail") || "";
   const quote = params.get("quote") || "";
+  const backUrl = params.get("backUrl") || "";
+  const safeBack = (backUrl.startsWith("https://") || backUrl.startsWith("http://")) ? backUrl : "about:blank";
 
   document.getElementById("reasonText").textContent = reasonMap[reason] || reason || "مخالفة سياسة الحظر";
   document.getElementById("detailText").textContent = detail || "محتوى غير مسموح به";
@@ -24,6 +29,6 @@
   }
 
   document.getElementById("backBtn").addEventListener("click", () => {
-    window.location.replace("about:blank");
+    window.location.replace(safeBack);
   });
 })();

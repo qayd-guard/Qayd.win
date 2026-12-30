@@ -302,6 +302,147 @@
     }
   }
 
+  function parseTargetJson(item) {
+    try { return item && item.targetJson ? JSON.parse(item.targetJson) : {}; }
+    catch { return {}; }
+  }
+
+  function findPendingForSetting(field) {
+    return state.pendingList.find((it) => it.action === "DISABLE_SETTING" && parseTargetJson(it).field === field) || null;
+  }
+
+  function findPendingForValue(action, value) {
+    return state.pendingList.find((it) => it.action === action && parseTargetJson(it).value === value) || null;
+  }
+
+  function findPendingForSchedule(index) {
+    return state.pendingList.find((it) =>
+      (it.action === "DISABLE_FOCUS" || it.action === "REMOVE_FOCUS") &&
+      parseTargetJson(it).index === index
+    ) || null;
+  }
+
+  function findPendingForAction(action) {
+    return state.pendingList.find((it) => it.action === action) || null;
+  }
+
+  function findPendingForExact(actionType, payload) {
+    const want = JSON.stringify(payload || {});
+    return state.pendingList.find((it) => {
+      if (it.action !== actionType) return false;
+      try {
+        const a = parseTargetJson(it);
+        const b = payload || {};
+        const aKeys = Object.keys(a).sort();
+        const bKeys = Object.keys(b).sort();
+        if (aKeys.length !== bKeys.length) return false;
+        return aKeys.every((k, i) => k === bKeys[i] && JSON.stringify(a[k]) === JSON.stringify(b[k]));
+      } catch {
+        return (it.targetJson || "{}") === want;
+      }
+    }) || null;
+  }
+
+  function pendingBadgeLabel(action) {
+    if (action === "DISABLE_SETTING" || action === "DISABLE_FOCUS") return "طلب إيقاف معلّق";
+    if (action === "REMOVE_KEYWORD" || action === "REMOVE_DOMAIN" || action === "REMOVE_APP" || action === "REMOVE_FOCUS") return "طلب حذف معلّق";
+    if (action === "SWITCH_ACCOUNTABILITY_MODE") return "طلب تحويل معلّق";
+    if (action === "UNLINK_PARTNER") return "طلب فك ارتباط معلّق";
+    if (action === "UNINSTALL") return "طلب إزالة معلّق";
+    return "طلب معلّق";
+  }
+
+  async function cancelPendingRequest(requestId) {
+    if (!requestId) return;
+    await pipeCall({ cmd: "CANCEL_ACTION", requestId });
+    await refreshPending();
+    toast("تم إلغاء الطلب المعلّق ✓", "ok");
+  }
+
+  function makeInlinePendingBadge(item) {
+    const badge = document.createElement("div");
+    badge.className = "pending-inline-badge";
+    badge.dataset.inlinePendingId = item.requestId;
+    badge.innerHTML = `<span class="p-dot"></span><span>${escapeHtml(pendingBadgeLabel(item.action))}</span><button type="button" class="p-cancel-x" title="إلغاء هذا الطلب">×</button>`;
+    badge.querySelector(".p-cancel-x").addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelPendingRequest(item.requestId);
+    });
+    return badge;
+  }
+
+  const switchFieldMap = [
+    ["swAdult", "blockAdultSites"],
+    ["swImgVidSearch", "blockImageVideoSearch"],
+    ["swSafeGoogle", "enforceSafeSearch"],
+    ["swSafeYouTube", "enforceYouTubeSafeSearch"],
+    ["swShorts", "blockYouTubeShorts"],
+    ["swReels", "blockInstagramReels"],
+    ["swTikTok", "blockTikTok"],
+    ["swWaChannels", "blockWhatsAppChannels"],
+    ["swTgSearch", "blockTelegramSearch"],
+    ["swStrict", "strictTamperLock"],
+    ["swBrowsers", "blockUnsupportedBrowsers"],
+    ["swBlockNewApps", "blockNewApps"],
+    ["swBlockVms", "blockVirtualMachines"],
+    ["swBlockVpns", "blockVpnApps"],
+    ["swIncognito", "disableIncognito"],
+    ["swExtLock", "enforceExtensionLock"],
+    ["swTamperAlert", "notifyPartnerOnTamper"]
+  ];
+
+  function renderInlinePendingBadges() {
+    document.querySelectorAll(".pending-inline-badge[data-auto-injected]").forEach((el) => el.remove());
+
+    for (const [swId, field] of switchFieldMap) {
+      const sw = document.getElementById(swId);
+      const host = sw ? sw.closest(".group-row, .toggle-card")?.querySelector(".toggle-info") : null;
+      if (!host) continue;
+      const pend = findPendingForSetting(field);
+      if (pend) {
+        const b = makeInlinePendingBadge(pend);
+        b.dataset.autoInjected = "1";
+        host.appendChild(b);
+      }
+    }
+
+    const focusPend = findPendingForSetting("focusModeForceEnabled");
+    const focusCopy = document.querySelector(".focus-now-copy");
+    if (focusCopy && focusPend) {
+      const b = makeInlinePendingBadge(focusPend);
+      b.dataset.autoInjected = "1";
+      focusCopy.appendChild(b);
+    }
+
+    const unlinkPend = findPendingForAction("UNLINK_PARTNER");
+    const activeBox = document.getElementById("mobileLinkedActive");
+    if (activeBox && unlinkPend) {
+      const b = makeInlinePendingBadge(unlinkPend);
+      b.dataset.autoInjected = "1";
+      activeBox.appendChild(b);
+    }
+
+    const uninstallPend = findPendingForAction("UNINSTALL");
+    const unlockPanelHead = document.querySelector(".unlock-panel .panel-head > div:first-child");
+    if (unlockPanelHead && uninstallPend) {
+      const b = makeInlinePendingBadge(uninstallPend);
+      b.dataset.autoInjected = "1";
+      unlockPanelHead.appendChild(b);
+    }
+
+    const switchPend = findPendingForAction("SWITCH_ACCOUNTABILITY_MODE");
+    if (switchPend) {
+      const targetMode = parseTargetJson(switchPend).targetMode;
+      const card = document.querySelector(`#partnerModeCards .choice-card[data-mode="${targetMode}"]`);
+      if (card) {
+        const b = makeInlinePendingBadge(switchPend);
+        b.dataset.autoInjected = "1";
+        card.appendChild(b);
+      }
+    }
+  }
+
   async function refreshPending() {
     if (!state.online) return;
     const p = await pipeCall({ cmd: "GET_PENDING" });
@@ -309,6 +450,16 @@
       state.pendingList = p.pending;
       updateStatusUiOnly();
       renderPendingList();
+      renderInlinePendingBadges();
+      renderChips("keywordsChips", state.cfg.globalKeywords, (val) => {
+        requestLoosen("REMOVE_KEYWORD", `حذف الكلمة المحظورة «${val}»`, { value: val });
+      }, "لا توجد كلمات مضافة بعد — اضغط (+ كلمة) للبدء.", (val) => findPendingForValue("REMOVE_KEYWORD", val));
+      renderChips("domainsChips", state.cfg.blockedDomains, (val) => {
+        requestLoosen("REMOVE_DOMAIN", `إلغاء حظر الموقع «${val}»`, { value: val });
+      }, "المواقع الإباحية الأساسية محجوبة تلقائياً. أضف أي موقع إضافي هنا.", (val) => findPendingForValue("REMOVE_DOMAIN", val));
+      renderChips("appsChips", state.cfg.blockedApps, (val) => {
+        requestLoosen("REMOVE_APP", `إلغاء حظر التطبيق «${val}»`, { value: val });
+      }, "لا توجد تطبيقات محظورة حالياً.", (val) => findPendingForValue("REMOVE_APP", val));
     }
     const bn = await pipeCall({ cmd: "GET_BLOCKED_NEW_APPS" });
     if (bn && bn.ok && Array.isArray(bn.apps)) {
@@ -443,6 +594,10 @@
       return;
     }
     const needsApproval = isLockActive();
+    if (needsApproval && findPendingForExact(actionType, payload)) {
+      toast("يوجد طلب معلّق بالفعل لهذا الإجراء — يمكنك إلغاؤه من علامة X بجانبه أو من الطلبات المعلّقة.", "warn");
+      return;
+    }
     const confirmText = needsApproval
       ? `<p style="line-height:1.8;font-size:15px;">هل أنت متأكد أنك تريد:<br/><strong>${escapeHtml(label)}</strong>؟</p>
          <p class="muted-small" style="margin-top:10px;">سيُرسل طلب خاص بهذا الإجراء وحده فقط إلى شريك الأمان — ولن يُفتح أي إعداد آخر!</p>`
@@ -605,11 +760,7 @@
       });
     });
     el.querySelectorAll("[data-p-cancel]").forEach((b) => {
-      b.addEventListener("click", async () => {
-        await pipeCall({ cmd: "CANCEL_ACTION", requestId: b.dataset.pCancel });
-        await refreshPending();
-        toast("تم إلغاء الطلب.", "ok");
-      });
+      b.addEventListener("click", () => cancelPendingRequest(b.dataset.pCancel));
     });
   }
 
@@ -702,18 +853,18 @@
     document.getElementById("swFocusForce").checked = !!state.cfg.focusModeForceEnabled;
     updateFocusDurationUi();
 
-    // Chips — clicking × NEVER deletes locally; it sends a per-action request!
+    // Chips — clicking × NEVER deletes locally; it sends a per-action request (or cancels pending inline!)
     renderChips("keywordsChips", state.cfg.globalKeywords, (val) => {
       requestLoosen("REMOVE_KEYWORD", `حذف الكلمة المحظورة «${val}»`, { value: val });
-    }, "لا توجد كلمات مضافة بعد — اضغط (+ كلمة) للبدء.");
+    }, "لا توجد كلمات مضافة بعد — اضغط (+ كلمة) للبدء.", (val) => findPendingForValue("REMOVE_KEYWORD", val));
 
     renderChips("domainsChips", state.cfg.blockedDomains, (val) => {
       requestLoosen("REMOVE_DOMAIN", `إلغاء حظر الموقع «${val}»`, { value: val });
-    }, "المواقع الإباحية الأساسية محجوبة تلقائياً. أضف أي موقع إضافي هنا.");
+    }, "المواقع الإباحية الأساسية محجوبة تلقائياً. أضف أي موقع إضافي هنا.", (val) => findPendingForValue("REMOVE_DOMAIN", val));
 
     renderChips("appsChips", state.cfg.blockedApps, (val) => {
       requestLoosen("REMOVE_APP", `إلغاء حظر التطبيق «${val}»`, { value: val });
-    }, "لا توجد تطبيقات محظورة حالياً.");
+    }, "لا توجد تطبيقات محظورة حالياً.", (val) => findPendingForValue("REMOVE_APP", val));
 
     // Removing an allowed browser tightens security -> executes immediately!
     renderChips("browsersChips", state.cfg.allowedBrowsers, (val) => {
@@ -736,6 +887,10 @@
     } else {
       fc.innerHTML = state.cfg.focusSchedules.map((f, idx) => {
         const wl = (f.whitelistedApps || []).length ? f.whitelistedApps.join("، ") : "لا استثناءات";
+        const schedPend = findPendingForSchedule(idx);
+        const pendHtml = schedPend
+          ? `<div class="pending-inline-badge" data-fs-pending-id="${escapeHtml(schedPend.requestId)}"><span class="p-dot"></span><span>${escapeHtml(pendingBadgeLabel(schedPend.action))}</span><button type="button" class="p-cancel-x" data-fs-cancel-pending="${escapeHtml(schedPend.requestId)}" title="إلغاء الطلب">×</button></div>`
+          : "";
         return `
           <div class="glass-card schedule-card interactive-glass">
             <div class="panel-head" style="margin-bottom:4px;">
@@ -744,11 +899,18 @@
             </div>
             <div class="schedule-time">${fmtMin(f.startMinutes)} – ${fmtMin(f.endMinutes)}</div>
             <div class="muted-small">المسموح به: ${escapeHtml(wl)}</div>
+            ${pendHtml}
             <div class="inline-actions" style="margin-top:12px;">
               <button class="pill-btn soft sm" data-fs-del="${idx}">حذف</button>
             </div>
           </div>`;
       }).join("");
+      fc.querySelectorAll("[data-fs-cancel-pending]").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          cancelPendingRequest(btn.dataset.fsCancelPending);
+        });
+      });
       fc.querySelectorAll("[data-fs-toggle]").forEach((el) => {
         el.addEventListener("change", () => {
           const idx = +el.dataset.fsToggle;
@@ -854,19 +1016,28 @@
     }
 
     renderPendingList();
+    renderInlinePendingBadges();
   }
 
-  function renderChips(id, items, onRemove, emptyText) {
+  function renderChips(id, items, onRemove, emptyText, pendingFinder = null) {
     const el = document.getElementById(id);
+    if (!el) return;
     if (!items || items.length === 0) {
       el.innerHTML = `<div class="empty-hint">${emptyText}</div>`;
       return;
     }
-    el.innerHTML = items.map((t, i) => `
-      <span class="tag-chip">${escapeHtml(t)}<button data-rm="${i}" title="إزالة">×</button></span>
-    `).join("");
+    el.innerHTML = items.map((t, i) => {
+      const pend = pendingFinder ? pendingFinder(t) : null;
+      if (pend) {
+        return `<span class="tag-chip pending-chip">${escapeHtml(t)} <span class="chip-pending-txt">• طلب حذف معلّق</span><button class="chip-cancel-x" data-cancel-req="${escapeHtml(pend.requestId)}" title="إلغاء الطلب المعلّق">×</button></span>`;
+      }
+      return `<span class="tag-chip">${escapeHtml(t)}<button data-rm="${i}" title="إزالة">×</button></span>`;
+    }).join("");
     el.querySelectorAll("button[data-rm]").forEach((b) => {
       b.addEventListener("click", () => onRemove(items[+b.dataset.rm]));
+    });
+    el.querySelectorAll("button[data-cancel-req]").forEach((b) => {
+      b.addEventListener("click", () => cancelPendingRequest(b.dataset.cancelReq));
     });
   }
 
@@ -1179,28 +1350,129 @@
     });
   });
 
-  // --- Mobile App Partner Account & Invite Wiring ---
-  async function handleAuth(cmd) {
-    if (!state.online) return toast("وضع المعاينة — شغّل المثبّت أولاً.", "warn");
+  // --- Dedicated Full-Screen Mobile App Partner Account Auth Screen ---
+  const authBackdrop = document.getElementById("authOverlayBackdrop");
+  const authModeSeg = document.getElementById("authModeSeg");
+  const authModeThumb = document.getElementById("authModeThumb");
+  const authFormStep = document.getElementById("authFormStep");
+  const authConfirmStep = document.getElementById("authConfirmStep");
+  const authVerifiedStep = document.getElementById("authVerifiedStep");
+  const authErrorEl = document.getElementById("authOverlayError");
+  const authConfirmPassWrap = document.getElementById("authConfirmPassWrap");
+  const authSubmitBtn = document.getElementById("authSubmitBtn");
+  let authScreenMode = "login";
+  let authBusy = false;
+
+  function showAuthStep(step) {
+    authFormStep.classList.toggle("hidden", step !== "form");
+    authConfirmStep.classList.toggle("hidden", step !== "confirm");
+    authVerifiedStep.classList.toggle("hidden", step !== "verified");
+  }
+
+  function setAuthError(msg) {
+    if (!msg) {
+      authErrorEl.classList.add("hidden");
+      authErrorEl.textContent = "";
+    } else {
+      authErrorEl.textContent = msg;
+      authErrorEl.classList.remove("hidden");
+    }
+  }
+
+  function setAuthMode(mode) {
+    authScreenMode = mode;
+    authModeSeg.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.authMode === mode));
+    authConfirmPassWrap.classList.toggle("hidden", mode !== "signup");
+    authSubmitBtn.textContent = mode === "signup" ? "إنشاء الحساب والمتابعة للتأكيد" : "تسجيل الدخول وتأكيد الحساب";
+    setAuthError("");
+    requestAnimationFrame(() => movePillIndicator(authModeSeg, authModeThumb, authModeSeg.querySelector(".seg-btn.active")));
+  }
+
+  function openAuthOverlay() {
+    setAuthError("");
+    showAuthStep("form");
+    document.getElementById("inpAuthPass").value = "";
+    document.getElementById("inpAuthPassConfirm").value = "";
+    authBackdrop.classList.remove("hidden");
+    setAuthMode("login");
+    setTimeout(() => document.getElementById("inpAuthEmail").focus(), 100);
+  }
+
+  function closeAuthOverlay() {
+    if (authBusy) return;
+    authBackdrop.classList.add("hidden");
+  }
+
+  async function submitAuthOverlay() {
+    if (authBusy) return;
+    if (!state.online) {
+      setAuthError("وضع المعاينة — شغّل المثبّت أولاً لتسجيل الدخول.");
+      return;
+    }
     const email = document.getElementById("inpAuthEmail").value.trim();
     const password = document.getElementById("inpAuthPass").value;
-    if (!email.includes("@") || password.length < 6) {
-      return toast("أدخل بريداً صحيحاً وكلمة مرور من 6 خانات على الأقل.", "warn");
+    const passConfirm = document.getElementById("inpAuthPassConfirm").value;
+    if (!email.includes("@") || !email.includes(".")) {
+      setAuthError("أدخل بريداً إلكترونياً صحيحاً.");
+      return;
     }
-    toast(cmd === "AUTH_SIGNUP" ? "جاري إنشاء الحساب..." : "جاري تسجيل الدخول...", "ok");
-    const r = await pipeCall({ cmd, email, password });
-    document.getElementById("inpAuthPass").value = "";
-    if (!r || !r.ok) {
-      return toast(r?.error || "تعذّر إتمام المصادقة.", "err");
+    if (password.length < 6) {
+      setAuthError("يجب أن تتكون كلمة المرور من 6 خانات على الأقل.");
+      return;
     }
-    if (r.emailConfirmationRequired) {
-      return toast(r.message || "أكّد بريدك الإلكتروني ثم سجّل الدخول.", "ok");
+    if (authScreenMode === "signup" && password !== passConfirm) {
+      setAuthError("كلمتا المرور غير متطابقتين.");
+      return;
     }
-    if (r.config) applyServerConfig(r.config);
-    toast("تم تسجيل دخول الجهاز بنجاح ✓", "ok");
+
+    authBusy = true;
+    authSubmitBtn.disabled = true;
+    document.getElementById("authOverlayCancelBtn").disabled = true;
+    authSubmitBtn.textContent = "جارٍ التحقق...";
+    setAuthError("");
+    const cmd = authScreenMode === "signup" ? "AUTH_SIGNUP" : "AUTH_LOGIN";
+    try {
+      const r = await pipeCall({ cmd, email, password });
+      document.getElementById("inpAuthPass").value = "";
+      document.getElementById("inpAuthPassConfirm").value = "";
+      if (!r || !r.ok) {
+        setAuthError(r?.error || "تعذّر إتمام المصادقة — تحقق من البيانات والإنترنت.");
+        return;
+      }
+      if (r.emailConfirmationRequired) {
+        document.getElementById("authConfirmEmail").textContent = email;
+        showAuthStep("confirm");
+        return;
+      }
+      if (r.config) applyServerConfig(r.config);
+      document.getElementById("authVerifiedEmail").textContent = r.config?.accountability?.ownerAccountEmail || email;
+      showAuthStep("verified");
+      toast("تم تسجيل الدخول وتأكيد الحساب بنجاح ✓", "ok");
+    } finally {
+      authBusy = false;
+      authSubmitBtn.disabled = false;
+      document.getElementById("authOverlayCancelBtn").disabled = false;
+      authSubmitBtn.textContent = authScreenMode === "signup" ? "إنشاء الحساب والمتابعة للتأكيد" : "تسجيل الدخول وتأكيد الحساب";
+    }
   }
-  document.getElementById("authLoginBtn").addEventListener("click", () => handleAuth("AUTH_LOGIN"));
-  document.getElementById("authSignupBtn").addEventListener("click", () => handleAuth("AUTH_SIGNUP"));
+
+  document.getElementById("openAuthScreenBtn").addEventListener("click", openAuthOverlay);
+  document.getElementById("authOverlayCancelBtn").addEventListener("click", closeAuthOverlay);
+  authModeSeg.querySelectorAll(".seg-btn").forEach((b) => b.addEventListener("click", () => setAuthMode(b.dataset.authMode)));
+  authSubmitBtn.addEventListener("click", submitAuthOverlay);
+  document.getElementById("authGoLoginBtn").addEventListener("click", () => {
+    showAuthStep("form");
+    setAuthMode("login");
+  });
+  document.getElementById("authDoneBtn").addEventListener("click", closeAuthOverlay);
+  authBackdrop.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing && e.target.tagName === "INPUT") {
+      e.preventDefault();
+      submitAuthOverlay();
+    } else if (e.key === "Escape") {
+      closeAuthOverlay();
+    }
+  });
   document.getElementById("authLogoutBtn").addEventListener("click", async () => {
     const r = await pipeCall({ cmd: "AUTH_LOGOUT" });
     if (r && r.ok && r.config) {
@@ -1471,7 +1743,7 @@
         listEl.innerHTML = `<div class="empty-hint">لا توجد نتائج مطابقة — يمكنك كتابة اسم الملف يدوياً بالأسفل.</div>`;
         return;
       }
-      listEl.innerHTML = filtered.slice(0, 80).map((a) => renderAppRowHtml(a, selectedExe === a.exe)).join("");
+      listEl.innerHTML = filtered.map((a) => renderAppRowHtml(a, selectedExe === a.exe)).join("");
       listEl.querySelectorAll(".app-picker-item").forEach((btn) => {
         btn.addEventListener("click", () => {
           selectedExe = btn.dataset.exe;
@@ -1489,11 +1761,47 @@
       tighten("ADD_APP", { value: v }, `تم حظر التطبيق ${v} فوراً ✓`), "حظر التطبيق");
   });
 
+  const SUPPORTED_WIN_BROWSERS = [
+    { name: "Google Chrome", exe: "chrome.exe" },
+    { name: "Microsoft Edge", exe: "msedge.exe" },
+    { name: "Mozilla Firefox", exe: "firefox.exe" },
+    { name: "Brave Browser", exe: "brave.exe" },
+    { name: "Opera", exe: "opera.exe" },
+    { name: "Vivaldi", exe: "vivaldi.exe" }
+  ];
+
   document.getElementById("openAddBrowserBtn").addEventListener("click", () => {
-    openAppPickerModal("اختر متصفحاً معتمداً إضافياً", (v) => {
-      setTimeout(() => requestLoosen("ADD_ALLOWED_BROWSER", `السماح بتشغيل المتصفح «${v}»`, { value: v }), 60);
-      return true;
-    }, "متابعة");
+    const allowedSet = new Set((state.cfg.allowedBrowsers || []).map((x) => x.toLowerCase()));
+    const avail = SUPPORTED_WIN_BROWSERS.filter((b) => !allowedSet.has(b.exe));
+    if (!avail.length) {
+      toast("جميع المتصفحات المدعومة مضافة بالفعل.", "ok");
+      return;
+    }
+    let picked = avail[0].exe;
+    openModal(
+      "إضافة متصفح مدعوم (بدون Yandex)",
+      `<p class="muted-small" style="margin-bottom:10px;">المتصفحات الخاضعة لمراقبة قَيد وإضافته فقط:</p>
+       <div class="app-picker-list" id="mSupportedBrowsersList">
+         ${avail.map((b, idx) => `
+           <button type="button" class="app-picker-item ${idx === 0 ? "selected" : ""}" data-exe="${b.exe}">
+             <span class="app-picker-left"><strong>${escapeHtml(b.name)}</strong></span>
+             <small>${escapeHtml(b.exe)}</small>
+           </button>`).join("")}
+       </div>`,
+      () => {
+        if (!picked) return false;
+        setTimeout(() => requestLoosen("ADD_ALLOWED_BROWSER", `السماح بتشغيل المتصفح «${picked}»`, { value: picked }), 60);
+        return true;
+      },
+      "متابعة"
+    );
+    const listEl = document.getElementById("mSupportedBrowsersList");
+    listEl?.querySelectorAll(".app-picker-item").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        picked = btn.dataset.exe;
+        listEl.querySelectorAll(".app-picker-item").forEach((x) => x.classList.toggle("selected", x === btn));
+      });
+    });
   });
 
   document.getElementById("openAddDomExBtn").addEventListener("click", () => {
@@ -1543,37 +1851,63 @@
   });
 
   document.getElementById("openAddFocusBtn").addEventListener("click", async () => {
+    const selectedSet = new Set();
     openModal("إنشاء جدول تركيز جديد",
       `<div class="field" style="margin-bottom:10px;"><label>اسم الجدول</label><input id="mName" value="ساعات الدراسة"/></div>
        <div class="form-row" style="margin:0 0 10px;">
          <div class="field"><label>يبدأ الساعة</label><input id="mStart" type="time" value="22:30"/></div>
          <div class="field"><label>ينتهي الساعة</label><input id="mEnd" type="time" value="06:00"/></div>
        </div>
-       <div class="field"><label>اختر البرامج المسموح بها أثناء التركيز (اضغط للتحديد)</label>
-         <div class="app-picker-list" id="mFocusAppsList" style="max-height:150px;"><div class="empty-hint">جاري تحميل البرامج...</div></div>
+       <div class="field" style="margin-bottom:6px;">
+         <label id="mFocusAppsLabel">اختر البرامج المسموح بها أثناء التركيز (اضغط للتحديد)</label>
+         <input id="mFocusAppSearch" placeholder="ابحث بين جميع البرامج..." style="margin-bottom:6px;" />
+         <div class="app-picker-list" id="mFocusAppsList" style="max-height:200px;"><div class="empty-hint">جاري تحميل جميع البرامج...</div></div>
        </div>`,
       () => {
         const parse = (t, def) => {
           const parts = (t || "").split(":");
           return parts.length === 2 ? (+parts[0]) * 60 + (+parts[1]) : def;
         };
-        const wl = Array.from(document.querySelectorAll("#mFocusAppsList .app-picker-item.selected")).map((x) => x.dataset.exe);
         return tighten("ADD_FOCUS", {
           name: document.getElementById("mName").value.trim() || "جدول تركيز",
           daysMask: 127,
           startMinutes: parse(document.getElementById("mStart").value, 22 * 60 + 30),
           endMinutes: parse(document.getElementById("mEnd").value, 6 * 60),
-          whitelistedApps: wl
+          whitelistedApps: Array.from(selectedSet)
         }, "تمت إضافة جدول التركيز فوراً ✓");
       });
 
     const apps = await getInstalledApps();
     const listEl = document.getElementById("mFocusAppsList");
+    const searchEl = document.getElementById("mFocusAppSearch");
+    const lblEl = document.getElementById("mFocusAppsLabel");
     if (!listEl) return;
-    listEl.innerHTML = apps.slice(0, 60).map((a) => renderAppRowHtml(a, false)).join("");
-    listEl.querySelectorAll(".app-picker-item").forEach((btn) => {
-      btn.addEventListener("click", () => btn.classList.toggle("selected"));
-    });
+
+    function updateFocusAppsLabel() {
+      if (lblEl) lblEl.textContent = `اختر البرامج المسموح بها أثناء التركيز (${selectedSet.size} / ${apps.length})`;
+    }
+    function drawFocusApps(filter = "") {
+      const f = filter.toLowerCase().trim();
+      const filtered = apps.filter((a) => !f || a.name.toLowerCase().includes(f) || a.exe.toLowerCase().includes(f));
+      if (!filtered.length) {
+        listEl.innerHTML = `<div class="empty-hint">لا توجد برامج مطابقة للبحث.</div>`;
+        return;
+      }
+      // Show ALL matching installed apps (NO .slice(0, 60) cap!), sorted Arabic first!
+      listEl.innerHTML = filtered.map((a) => renderAppRowHtml(a, selectedSet.has(a.exe))).join("");
+      listEl.querySelectorAll(".app-picker-item").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const exe = btn.dataset.exe;
+          if (selectedSet.has(exe)) selectedSet.delete(exe);
+          else selectedSet.add(exe);
+          btn.classList.toggle("selected", selectedSet.has(exe));
+          updateFocusAppsLabel();
+        });
+      });
+    }
+    updateFocusAppsLabel();
+    drawFocusApps();
+    searchEl?.addEventListener("input", () => drawFocusApps(searchEl.value));
   });
 
   // --- Signed Auto-Update Flow ---

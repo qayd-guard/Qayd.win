@@ -167,6 +167,17 @@ inline bool DeserializeConfig(const std::string& jsonText, model::ShieldConfig& 
     cfg.upstreamDnsSecondary = readStr("upstreamDnsSecondary", "94.140.14.15");
 
     readStrArray(root.Get("allowedBrowsers"), cfg.allowedBrowsers);
+    // Always purge Yandex from allowed browsers even if present in legacy configs
+    cfg.allowedBrowsers.erase(
+        std::remove_if(cfg.allowedBrowsers.begin(), cfg.allowedBrowsers.end(),
+                       [](const std::string& b) {
+                           std::string lb = model::ToLowerAscii(b);
+                           return lb == "yandex.exe" || lb == "browser.exe";
+                       }),
+        cfg.allowedBrowsers.end());
+    if (cfg.allowedBrowsers.empty()) {
+        cfg.allowedBrowsers = { "chrome.exe", "msedge.exe", "firefox.exe" };
+    }
     readStrArray(root.Get("blockedDomains"), cfg.blockedDomains);
     readStrArray(root.Get("blockedApps"), cfg.blockedApps);
     readStrArray(root.Get("globalKeywords"), cfg.globalKeywords);

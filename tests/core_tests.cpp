@@ -186,6 +186,44 @@ int main() {
     // Replay of the SAME approved decision MUST fail!
     assert(!mgr.ConsumeRemoteDecision(loadedMobile.accountability, okDec, outCh, err, true));
 
+    // 7. Duplicate pending challenge prevention
+    PendingChallenge dupCheck;
+    assert(!mgr.FindExistingPending("DISABLE_SETTING", targetHash, dupCheck));
+    mgr.RegisterMobileChallenge(ch, true);
+    assert(mgr.FindExistingPending("DISABLE_SETTING", targetHash, dupCheck));
+    assert(dupCheck.requestId == reqCode);
+
+    ShieldConfig pinCfg;
+    pinCfg.strictTamperLock = true;
+    pinCfg.accountability.mode = "partner_pin";
+    pinCfg.accountability.partnerPinSaltHex = "01020304";
+    pinCfg.accountability.partnerPinHashHex = AccountabilityManager::HashPartnerPin("01020304", "123456");
+    AccountabilityManager pinMgr;
+    std::string pinTarget = "{\"field\":\"blockTikTok\"}";
+    auto r1 = pinMgr.CreateChallenge(pinCfg, "DISABLE_SETTING", "disable", pinTarget, true);
+    auto r2 = pinMgr.CreateChallenge(pinCfg, "DISABLE_SETTING", "disable", pinTarget, true);
+    assert(r1.ok && !r1.alreadyPending);
+    assert(!r2.ok && r2.alreadyPending && r2.requestId == r1.requestId);
+    assert(pinMgr.GetPendingList().size() == 1);
+    assert(pinMgr.GetPendingList()[0].Get("targetJson").AsString() == pinTarget);
+
+    // 8. Legacy Yandex purge from allowedBrowsers
+    ShieldConfig browserCfg;
+    assert(DeserializeConfig("{\"allowedBrowsers\":[\"chrome.exe\",\"yandex.exe\",\"browser.exe\",\"brave.exe\"]}", browserCfg));
+    assert(browserCfg.allowedBrowsers.size() == 2);
+    assert(browserCfg.allowedBrowsers[0] == "chrome.exe");
+    assert(browserCfg.allowedBrowsers[1] == "brave.exe");
+
+    // 9. Empty allowedBrowsers falls back cleanly to Chrome/Edge/Firefox
+    ShieldConfig emptyBrCfg;
+    assert(DeserializeConfig("{\"allowedBrowsers\":[\"yandex.exe\"]}", emptyBrCfg));
+    assert(emptyBrCfg.allowedBrowsers.size() == 3);
+
+    // 10. NormalizeHost strips schemes, www., paths, queries, ports, and whitespace
+    assert(NormalizeHost("  https://www.BadSite.ORG:443/path?a=1#top ") == "badsite.org");
+    assert(HostMatchesPattern("m.badsite.org", "https://www.badsite.org/foo"));
+    assert(!HostMatchesPattern("notbadsite.org", "badsite.org"));
+
     std::cout << "ALL CORE TESTS PASSED!\n";
     return 0;
 }

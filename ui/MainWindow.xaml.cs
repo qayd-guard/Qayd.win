@@ -775,8 +775,24 @@ public partial class MainWindow : Window
             catch { }
         }
 
+        var arCulture = new System.Globalization.CultureInfo("ar");
+        static bool StartsWithArabic(string name)
+        {
+            foreach (char ch in name)
+            {
+                if (!char.IsLetter(ch)) continue;
+                return (ch >= '\u0600' && ch <= '\u06FF') ||
+                       (ch >= '\u0750' && ch <= '\u077F') ||
+                       (ch >= '\u08A0' && ch <= '\u08FF') ||
+                       (ch >= '\uFB50' && ch <= '\uFDFF') ||
+                       (ch >= '\uFE70' && ch <= '\uFEFF');
+            }
+            return false;
+        }
+
         return map.Values
-            .OrderBy(a => a.name, StringComparer.CurrentCultureIgnoreCase)
+            .OrderBy(a => StartsWithArabic(a.name) ? 0 : 1)
+            .ThenBy(a => a.name, StringComparer.Create(arCulture, ignoreCase: true))
             .Select(a => new InstalledAppEntry(a.name, a.exe, a.path, ExtractIconDataUri(a.iconHint, a.path)))
             .ToList();
     }

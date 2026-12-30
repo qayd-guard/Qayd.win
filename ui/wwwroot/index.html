@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>قَيد — Qayd</title>
-  <link rel="stylesheet" href="styles.css?v=14" />
+  <link rel="stylesheet" href="styles.css?v=15" />
 </head>
 <body>
   <!-- Optical Liquid Glass SVG Refraction Filter -->
@@ -537,19 +537,9 @@
           <p class="muted-small">سجّل دخولك بحسابك ثم أدخل بريد شريك الأمان (حساب مختلف) لإرسال دعوة ربط — لا يُقفل الجهاز إلا بعد قبول الشريك من تطبيقه.</p>
 
           <div id="mobileStepAuth">
-            <div class="form-row">
-              <div class="field">
-                <label>بريدك الإلكتروني (حسابك)</label>
-                <input type="email" id="inpAuthEmail" dir="ltr" placeholder="you@example.com" />
-              </div>
-              <div class="field">
-                <label>كلمة المرور</label>
-                <input type="password" id="inpAuthPass" dir="ltr" autocomplete="off" placeholder="6 خانات أو أكثر" />
-              </div>
-            </div>
+            <p class="muted-small" style="margin:10px 0 12px;line-height:1.75;">تُفتح شاشة مستقلة كاملة لتسجيل الدخول أو إنشاء حساب وتأكيده قبل العودة إلى هنا.</p>
             <div class="inline-actions">
-              <button class="pill-btn primary" id="authLoginBtn">تسجيل الدخول</button>
-              <button class="pill-btn soft" id="authSignupBtn">إنشاء حساب جديد</button>
+              <button type="button" class="pill-btn primary" id="openAuthScreenBtn">تسجيل الدخول / إنشاء وتأكيد حساب</button>
             </div>
           </div>
 
@@ -598,7 +588,7 @@
         </div>
 
         <!-- Partner Tamper Alerts -->
-        <div class="glass-card toggle-card interactive-glass" style="margin-bottom:16px;">
+        <div class="glass-card toggle-card interactive-glass" data-setting-row="notifyPartnerOnTamper" style="margin-bottom:16px;">
           <div class="toggle-info">
             <strong>تنبيه الشريك عند محاولة العبث أو 3 مخالفات خلال دقيقتين</strong>
             <span>يرسل إشعاراً فورياً لتطبيق شريكك عند محاولة إيقاف الخدمة أو رصد 3 مخالفات خلال دقيقتين</span>
@@ -746,9 +736,72 @@
     </div>
   </div>
 
+  <!-- Dedicated Full-Screen Account Sign-in / Sign-up / Confirmation Sheet -->
+  <div class="auth-fullscreen-backdrop hidden" id="authOverlayBackdrop">
+    <div class="auth-topbar">
+      <button type="button" class="glass-chip icon-chip" id="authOverlayCancelBtn">
+        <span>×</span>
+        <span>إلغاء</span>
+      </button>
+      <span class="auth-topbar-title">حساب تطبيق قَيد (شريك الأمان)</span>
+      <span style="width:76px;"></span>
+    </div>
+
+    <div class="auth-center-wrap">
+      <div class="auth-hero">
+        <img src="assets/app-icon.png" alt="قَيد" class="auth-logo" />
+        <h2>ربط وتأكيد حساب قَيد</h2>
+        <p>لن تخرج من هذه الصفحة حتى يتم تأكيد الحساب وتسجيل الجهاز، أو يمكنك الضغط على «إلغاء» في الأعلى.</p>
+      </div>
+
+      <div class="glass-card auth-card" id="authFormStep">
+        <div class="segmented-glass auth-seg" id="authModeSeg">
+          <div class="seg-thumb" id="authModeThumb"></div>
+          <button type="button" class="seg-btn active" data-auth-mode="login">تسجيل الدخول</button>
+          <button type="button" class="seg-btn" data-auth-mode="signup">حساب جديد</button>
+        </div>
+
+        <div class="field" style="margin-top:14px;">
+          <label>البريد الإلكتروني</label>
+          <input type="email" id="inpAuthEmail" dir="ltr" placeholder="you@example.com" />
+        </div>
+        <div class="field" style="margin-top:10px;">
+          <label>كلمة المرور (6 خانات أو أكثر)</label>
+          <input type="password" id="inpAuthPass" dir="ltr" autocomplete="off" placeholder="••••••••" />
+        </div>
+        <div class="field hidden" id="authConfirmPassWrap" style="margin-top:10px;">
+          <label>تأكيد كلمة المرور</label>
+          <input type="password" id="inpAuthPassConfirm" dir="ltr" autocomplete="off" placeholder="••••••••" />
+        </div>
+
+        <div class="auth-error hidden" id="authOverlayError"></div>
+
+        <div style="margin-top:16px;">
+          <button type="button" class="pill-btn primary" id="authSubmitBtn" style="width:100%;">تسجيل الدخول وتأكيد الحساب</button>
+        </div>
+      </div>
+
+      <div class="glass-card auth-card hidden" id="authConfirmStep" style="text-align:center;">
+        <div class="auth-status-icon blue">✉</div>
+        <h3 style="margin-bottom:6px;">أكّد بريدك الإلكتروني</h3>
+        <div id="authConfirmEmail" dir="ltr" style="color:var(--accent);font-weight:700;margin-bottom:10px;"></div>
+        <p class="muted-small" style="line-height:1.8;margin-bottom:18px;">أرسلنا رابط التفعيل إلى بريدك الإلكتروني (تحقق من البريد العشوائي أيضاً). افتح الرسالة وأكّد الحساب ثم اضغط الزر أدناه لتسجيل الدخول.</p>
+        <button type="button" class="pill-btn primary" id="authGoLoginBtn" style="width:100%;">لقد أكّدت بريدي — تسجيل الدخول</button>
+      </div>
+
+      <div class="glass-card auth-card hidden" id="authVerifiedStep" style="text-align:center;">
+        <div class="auth-status-icon emerald">✓</div>
+        <h3 style="margin-bottom:6px;">تم تأكيد الحساب وتسجيل الجهاز ✓</h3>
+        <div id="authVerifiedEmail" dir="ltr" style="color:var(--accent-2);font-weight:700;margin-bottom:10px;"></div>
+        <p class="muted-small" style="line-height:1.8;margin-bottom:18px;">أصبح حسابك جاهزاً الآن. اضغط «متابعة» للعودة إلى صفحة شريك الأمان وإرسال دعوة الربط.</p>
+        <button type="button" class="pill-btn primary" id="authDoneBtn" style="width:100%;">متابعة إلى شريك الأمان</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Container -->
   <div class="toast-stack" id="toastStack"></div>
 
-  <script src="app.js?v=20"></script>
+  <script src="app.js?v=21"></script>
 </body>
 </html>

@@ -938,10 +938,25 @@ void InspectForegroundWindowUia(IUIAutomation* uia,
             collectedLower.find("udm=39") != std::string::npos ||
             collectedLower.find("udm=36") != std::string::npos ||
             collectedLower.find("udm=4") != std::string::npos ||
+            collectedLower.find("images.google.") != std::string::npos ||
+            collectedLower.find("video.google.") != std::string::npos ||
+            collectedLower.find("videos.google.") != std::string::npos ||
+            collectedLower.find("/imghp") != std::string::npos ||
+            collectedLower.find("/videohp") != std::string::npos ||
             collectedLower.find("/shortvideos") != std::string::npos ||
-            collectedLower.find("/images/search") != std::string::npos ||
-            collectedLower.find("/videos/search") != std::string::npos ||
-            collectedLower.find("/videos/riverview") != std::string::npos ||
+            collectedLower.find("bing.com/images") != std::string::npos ||
+            collectedLower.find("bing.com/videos") != std::string::npos ||
+            collectedLower.find("search.brave.com/images") != std::string::npos ||
+            collectedLower.find("search.brave.com/videos") != std::string::npos ||
+            collectedLower.find("search.brave.com/video") != std::string::npos ||
+            collectedLower.find("ecosia.org/images") != std::string::npos ||
+            collectedLower.find("ecosia.org/videos") != std::string::npos ||
+            collectedLower.find("images.search.yahoo.") != std::string::npos ||
+            collectedLower.find("video.search.yahoo.") != std::string::npos ||
+            (collectedLower.find("yandex.") != std::string::npos && (collectedLower.find("/images") != std::string::npos || collectedLower.find("/video") != std::string::npos)) ||
+            (collectedLower.find("qwant.com") != std::string::npos && (collectedLower.find("t=images") != std::string::npos || collectedLower.find("t=videos") != std::string::npos)) ||
+            collectedLower.find("ia=images") != std::string::npos ||
+            collectedLower.find("ia=videos") != std::string::npos ||
             collectedLower.find("iax=images") != std::string::npos ||
             collectedLower.find("iax=videos") != std::string::npos) {
             releaseRoot();
@@ -968,7 +983,8 @@ void InspectForegroundWindowUia(IUIAutomation* uia,
     }
 
     if (cfg.blockTelegramSearch && procLower == "telegram.exe") {
-        // Inspect focused element name in Telegram Desktop for search bar activity
+        // Inspect focused element AND visible Telegram Desktop search/global-results cues
+        bool triggeredTg = false;
         IUIAutomationElement* foc = nullptr;
         if (SUCCEEDED(uia->GetFocusedElement(&foc)) && foc) {
             BSTR nm = nullptr;
@@ -987,23 +1003,54 @@ void InspectForegroundWindowUia(IUIAutomation* uia,
                 }
                 vp->Release();
             }
+            CONTROLTYPEID ctype = 0;
+            foc->get_CurrentControlType(&ctype);
             foc->Release();
-            if (!focVal.empty() && (focName == "search" || focName == "بحث" || focName.find("search") != std::string::npos)) {
-                releaseRoot();
-                // Clear Telegram search text immediately & notify
-                INPUT inputs[4]{};
-                inputs[0].type = INPUT_KEYBOARD; inputs[0].ki.wVk = VK_CONTROL;
-                inputs[1].type = INPUT_KEYBOARD; inputs[1].ki.wVk = 'A';
-                inputs[2].type = INPUT_KEYBOARD; inputs[2].ki.wVk = 'A'; inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
-                inputs[3].type = INPUT_KEYBOARD; inputs[3].ki.wVk = VK_CONTROL; inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
-                SendInput(4, inputs, sizeof(INPUT));
-                INPUT bs[2]{};
-                bs[0].type = INPUT_KEYBOARD; bs[0].ki.wVk = VK_BACK;
-                bs[1].type = INPUT_KEYBOARD; bs[1].ki.wVk = VK_BACK; bs[1].ki.dwFlags = KEYEVENTF_KEYUP;
-                SendInput(2, bs, sizeof(INPUT));
-                ShowBlockOverlay("حظر بحث تيليجرام", "Telegram Search", cfg);
-                return;
+
+            bool isLocalChatSearch =
+                (focName.find("in this chat") != std::string::npos) ||
+                (focName.find("في هذه المحادثة") != std::string::npos) ||
+                (focName.find("messages") != std::string::npos) ||
+                (focName.find("الرسائل") != std::string::npos);
+
+            bool isSearchBox = !isLocalChatSearch && (
+                focName == "search" || focName == "بحث" || focName == "البحث" ||
+                focName.find("search") != std::string::npos ||
+                focName.find("بحث") != std::string::npos);
+
+            if (isSearchBox && !focVal.empty()) {
+                triggeredTg = true;
+            } else if (!isLocalChatSearch && ctype == UIA_EditControlTypeId && !focVal.empty() &&
+                       (collectedLower.find("global search") != std::string::npos ||
+                        collectedLower.find("بحث عام") != std::string::npos ||
+                        collectedLower.find("البحث العام") != std::string::npos ||
+                        collectedLower.find("public posts") != std::string::npos ||
+                        collectedLower.find("منشورات عامة") != std::string::npos ||
+                        collectedLower.find("global results") != std::string::npos ||
+                        collectedLower.find("chats and contacts") != std::string::npos ||
+                        collectedLower.find("الدردشات وجهات الاتصال") != std::string::npos)) {
+                triggeredTg = true;
             }
+        }
+        if (triggeredTg) {
+            releaseRoot();
+            // Clear Telegram search text and dismiss overlay with Esc so it never loops
+            SetForegroundWindow(hwnd);
+            INPUT inputs[6]{};
+            inputs[0].type = INPUT_KEYBOARD; inputs[0].ki.wVk = VK_CONTROL;
+            inputs[1].type = INPUT_KEYBOARD; inputs[1].ki.wVk = 'A';
+            inputs[2].type = INPUT_KEYBOARD; inputs[2].ki.wVk = 'A'; inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+            inputs[3].type = INPUT_KEYBOARD; inputs[3].ki.wVk = VK_CONTROL; inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+            inputs[4].type = INPUT_KEYBOARD; inputs[4].ki.wVk = VK_BACK;
+            inputs[5].type = INPUT_KEYBOARD; inputs[5].ki.wVk = VK_BACK; inputs[5].ki.dwFlags = KEYEVENTF_KEYUP;
+            SendInput(6, inputs, sizeof(INPUT));
+            Sleep(30);
+            INPUT esc[2]{};
+            esc[0].type = INPUT_KEYBOARD; esc[0].ki.wVk = VK_ESCAPE;
+            esc[1].type = INPUT_KEYBOARD; esc[1].ki.wVk = VK_ESCAPE; esc[1].ki.dwFlags = KEYEVENTF_KEYUP;
+            SendInput(2, esc, sizeof(INPUT));
+            ShowBlockOverlay("حظر بحث تيليجرام", "Telegram Global Search", cfg);
+            return;
         }
     }
 

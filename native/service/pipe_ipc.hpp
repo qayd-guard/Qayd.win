@@ -25,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace qayd::ipc {
@@ -101,6 +102,8 @@ private:
     std::mutex modeSwitchMu_;
     uint64_t modeSwitchUnlockUntilEpoch_ = 0;
     std::string unlockedTargetMode_;
+    std::mutex inFlightReqMu_;
+    std::unordered_set<std::string> inFlightReqKeys_;
 
     static constexpr wchar_t kBlockedNewAppsPath[] = L"C:\\ProgramData\\Qayd\\blocked_new_apps.json";
 
@@ -500,8 +503,12 @@ private:
             return true;
         }
         if (actionType == "ADD_ALLOWED_BROWSER") {
-            std::string v = payload.Get("value").AsString();
+            std::string v = model::ToLowerAscii(model::TrimUtf8(payload.Get("value").AsString()));
             if (v.empty()) { outErr = "Empty browser"; return false; }
+            if (v == "yandex.exe" || v == "browser.exe") {
+                outErr = "تم استبعاد متصفح Yandex نهائياً من المتصفحات المسموح بها.";
+                return false;
+            }
             if (std::find(cfg.allowedBrowsers.begin(), cfg.allowedBrowsers.end(), v) == cfg.allowedBrowsers.end()) {
                 cfg.allowedBrowsers.push_back(v);
             }
@@ -1164,12 +1171,47 @@ private:
             }
 
             std::string targetJson = payload.IsNull() ? "{}" : json::Dump(payload, 0);
+            std::string targetHash = accountability::AccountabilityManager::Sha256HexLower(targetJson);
+            std::string dedupeKey = actionType + "|" + targetHash;
+
+            // Block duplicate pending requests for the exact same action & target (even if clicked 100 times!)
+            {
+                accountability::PendingChallenge existing;
+                if (acc_.FindExistingPending(actionType, targetHash, existing)) {
+                    json::Object resp;
+                    resp["ok"] = false;
+                    resp["alreadyPending"] = true;
+                    resp["requestId"] = existing.requestId;
+                    resp["message"] = "يوجد طلب معلّق بالفعل لهذا الإجراء — يمكنك إلغاؤه من علامة X بجانبه أو من الطلبات المعلّقة.";
+                    resp["error"] = resp["message"];
+                    return json::Dump(json::Value(std::move(resp)), 0);
+                }
+            }
+
+            // Guard against concurrent double-click races while submitting to Supabase/FCM
+            {
+                std::lock_guard lk(inFlightReqMu_);
+                if (!inFlightReqKeys_.insert(dedupeKey).second) {
+                    json::Object resp;
+                    resp["ok"] = false;
+                    resp["alreadyPending"] = true;
+                    resp["message"] = "جارٍ إرسال الطلب بالفعل — يُرجى الانتظار لحظة.";
+                    resp["error"] = resp["message"];
+                    return json::Dump(json::Value(std::move(resp)), 0);
+                }
+            }
+            struct InFlightGuard {
+                std::mutex& m;
+                std::unordered_set<std::string>& s;
+                std::string k;
+                ~InFlightGuard() { std::lock_guard lk(m); s.erase(k); }
+            } guard{ inFlightReqMu_, inFlightReqKeys_, dedupeKey };
+
             if (cfg.accountability.mode == "mobile_app") {
                 if (!partnerSync_) {
                     return "{\"ok\":false,\"error\":\"خدمة مزامنة تطبيق قَيد غير جاهزة.\"}";
                 }
                 std::string reqId = accountability::AccountabilityManager::GenerateRequestId();
-                std::string targetHash = accountability::AccountabilityManager::Sha256HexLower(targetJson);
                 std::string remoteUuid, subErr;
                 if (!partnerSync_->SubmitApprovalRequest(cfg, reqId, actionType, label, targetHash, remoteUuid, subErr)) {
                     json::Object resp;
@@ -1206,6 +1248,7 @@ private:
             auto res = acc_.CreateChallenge(cfg, actionType, label, targetJson);
             json::Object resp;
             resp["ok"] = res.ok;
+            resp["alreadyPending"] = res.alreadyPending;
             resp["appliedImmediately"] = false;
             resp["mode"] = cfg.accountability.mode;
             resp["requestId"] = res.requestId;

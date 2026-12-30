@@ -78,6 +78,7 @@ public:
 
     struct ChallengeResult {
         bool ok = false;
+        bool alreadyPending = false;
         std::string requestId;
         std::string targetSha256;
         uint64_t readyDelaySeconds = 0;
@@ -314,6 +315,8 @@ public:
             o["requestId"] = ch.requestId;
             o["action"] = ch.action;
             o["detail"] = ch.detail;
+            o["targetJson"] = ch.targetJson;
+            o["targetSha256"] = ch.targetSha256;
             o["mode"] = ch.mode;
             int64_t rem = (ch.readyAfterTickMs > nowTick)
                               ? static_cast<int64_t>((ch.readyAfterTickMs - nowTick) / 1000ULL)
@@ -323,6 +326,20 @@ public:
             arr.emplace_back(std::move(o));
         }
         return arr;
+    }
+
+    bool FindExistingPending(const std::string& action,
+                             const std::string& targetSha256Lower,
+                             PendingChallenge& outChallenge) {
+        std::lock_guard lk(mu_);
+        std::string wantHash = model::ToLowerAscii(targetSha256Lower);
+        for (const auto& [id, ch] : challenges_) {
+            if (ch.action == action && model::ToLowerAscii(ch.targetSha256) == wantHash) {
+                outChallenge = ch;
+                return true;
+            }
+        }
+        return false;
     }
 
     bool CancelChallenge(const std::string& requestId, std::string* outMode = nullptr) {
@@ -403,7 +420,8 @@ public:
     ChallengeResult CreateChallenge(const model::ShieldConfig& cfg,
                                     const std::string& action,
                                     const std::string& detail,
-                                    const std::string& targetJson = "") {
+                                    const std::string& targetJson = "",
+                                    bool skipPersistForTest = false) {
         ChallengeResult res;
         std::string mode = cfg.accountability.mode;
         if (mode == "none" || !cfg.strictTamperLock) {
@@ -421,6 +439,19 @@ public:
 
         std::string normalizedTarget = targetJson.empty() ? "{}" : targetJson;
         std::string targetHash = Sha256HexLower(normalizedTarget);
+
+        // Deduplicate: never create a second pending challenge for the exact same action & target!
+        {
+            PendingChallenge existing;
+            if (FindExistingPending(action, targetHash, existing)) {
+                res.ok = false;
+                res.alreadyPending = true;
+                res.requestId = existing.requestId;
+                res.targetSha256 = existing.targetSha256;
+                res.message = "يوجد طلب معلّق بالفعل لهذا الإجراء — يمكنك إلغاؤه من علامة X بجانبه أو من الطلبات المعلّقة.";
+                return res;
+            }
+        }
 
         if (mode == "partner_pin") {
             if (cfg.accountability.partnerPinHashHex.empty()) {
@@ -442,7 +473,7 @@ public:
             {
                 std::lock_guard lk(mu_);
                 challenges_[reqId] = ch;
-                PersistPendingChallenges();
+                if (!skipPersistForTest) PersistPendingChallenges();
             }
             res.ok = true;
             res.requestId = reqId;
@@ -470,7 +501,7 @@ public:
             {
                 std::lock_guard lk(mu_);
                 challenges_[reqId] = ch;
-                PersistPendingChallenges();
+                if (!skipPersistForTest) PersistPendingChallenges();
             }
             res.ok = true;
             res.requestId = reqId;
