@@ -247,6 +247,33 @@ int main() {
     acctLockCfg.accountability.partnerLinkId.clear();
     assert(!IsAccountLockedByPartner(acctLockCfg));
 
+    // 12. Canonical decision payload normalizes lowercase Windows deviceId to uppercase Supabase device_code
+    std::string lowerDevId = "2944ea2508230003";
+    std::string upperDevId = "2944EA2508230003";
+    std::string caseTargetHash = AccountabilityManager::Sha256HexLower("{}");
+    uint64_t caseDecidedAt = 1798696075ULL;
+    std::string signedByPartner = AccountabilityManager::BuildCanonicalDecisionPayload(
+        "E3972C05", upperDevId, "UNLINK_PARTNER", caseTargetHash, "approved", caseDecidedAt);
+    std::string casePub, caseSig;
+    assert(GenerateEcdsaP256KeypairAndSign(signedByPartner, casePub, caseSig));
+    AccountabilityConfig lowerDevAcc;
+    lowerDevAcc.deviceId = lowerDevId;
+    lowerDevAcc.partnerSignPubKeyHex = casePub;
+    PendingChallenge caseCh;
+    caseCh.requestId = "E3972C05";
+    caseCh.action = "UNLINK_PARTNER";
+    caseCh.detail = "unlink";
+    caseCh.targetJson = "{}";
+    caseCh.targetSha256 = caseTargetHash;
+    caseCh.mode = "mobile_app";
+    AccountabilityManager caseMgr;
+    caseMgr.RegisterMobileChallenge(caseCh, true);
+    RemoteDecision caseDec{ "uuid-case", "E3972C05", "UNLINK_PARTNER", caseTargetHash, "approved", caseSig, "k-case", caseDecidedAt };
+    PendingChallenge caseOut;
+    std::string caseErr;
+    assert(caseMgr.ConsumeRemoteDecision(lowerDevAcc, caseDec, caseOut, caseErr, true));
+    assert(caseOut.requestId == "E3972C05");
+
     std::cout << "ALL CORE TESTS PASSED!\n";
     return 0;
 }

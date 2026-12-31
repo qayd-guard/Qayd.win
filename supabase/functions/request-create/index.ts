@@ -44,23 +44,24 @@ Deno.serve(async (req) => {
       .eq("status", "pending")
       .lte("expires_at", new Date().toISOString());
 
-    // Rate limiting: max 5 active pending, max 20 created in last hour
-    const { count: pendingCount } = await db
-      .from("approval_requests")
-      .select("id", { count: "exact", head: true })
-      .eq("device_id", device.id)
-      .eq("status", "pending");
+    // Rate limiting: max 5 active pending, max 20 created in last hour (run in parallel for lower latency)
+    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const [{ count: pendingCount }, { count: hourCount }] = await Promise.all([
+      db
+        .from("approval_requests")
+        .select("id", { count: "exact", head: true })
+        .eq("device_id", device.id)
+        .eq("status", "pending"),
+      db
+        .from("approval_requests")
+        .select("id", { count: "exact", head: true })
+        .eq("device_id", device.id)
+        .gte("created_at", oneHourAgo),
+    ]);
 
     if ((pendingCount ?? 0) >= 5) {
       return jsonResponse({ ok: false, error: "لديك 5 طلبات معلّقة بالفعل — انتظر رد الشريك أو ألغِ أحدها." }, 429);
     }
-
-    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
-    const { count: hourCount } = await db
-      .from("approval_requests")
-      .select("id", { count: "exact", head: true })
-      .eq("device_id", device.id)
-      .gte("created_at", oneHourAgo);
 
     if ((hourCount ?? 0) >= 20) {
       return jsonResponse({ ok: false, error: "تجاوزت الحد المسموح (20 طلباً في الساعة). حاول لاحقاً." }, 429);

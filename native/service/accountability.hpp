@@ -100,7 +100,15 @@ public:
         return crypto::ToHex(crypto::Sha256(input.data(), input.size()));
     }
 
+    static std::string ToUpperAsciiCopy(std::string s) {
+        for (char& c : s) {
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        }
+        return s;
+    }
+
     // Must match Supabase Edge Functions & Android Kotlin byte-for-byte!
+    // deviceCode & requestCode are ALWAYS uppercased because Supabase device-register normalizes device_code to uppercase.
     // Approved decisions NEVER expire before first consumption (no apply_expires_at field).
     static std::string BuildCanonicalDecisionPayload(const std::string& requestCode,
                                                      const std::string& deviceCode,
@@ -108,7 +116,7 @@ public:
                                                      const std::string& targetSha256Lower,
                                                      const std::string& decision,
                                                      uint64_t decidedAt) {
-        return "v1|" + requestCode + "|" + deviceCode + "|" + actionType + "|" +
+        return "v1|" + ToUpperAsciiCopy(requestCode) + "|" + ToUpperAsciiCopy(deviceCode) + "|" + actionType + "|" +
                model::ToLowerAscii(targetSha256Lower) + "|" + decision + "|" +
                std::to_string(decidedAt);
     }

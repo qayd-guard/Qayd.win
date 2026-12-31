@@ -19,6 +19,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace qayd::partner_sync {
@@ -436,8 +437,15 @@ public:
                     // If already absent locally, avoid stuck loop only for expired/denied
                     if (dec.status == "expired") {
                         SendMarkConsumed(devToken, dec.requestCode);
-                    } else if (verifyErr.find("signature") != std::string::npos) {
-                        eventLog_.Record("tamper", "رفض توقيع رقمي غير صالح لقرار شريك الأمان", dec.requestCode);
+                    } else if (verifyErr.find("signature") != std::string::npos ||
+                               verifyErr.find("mismatch") != std::string::npos) {
+                        uint64_t nowEp = accountability::AccountabilityManager::NowEpochSec();
+                        auto& lastWarn = lastSigWarnEpoch_[dec.requestCode];
+                        if (lastWarn == 0 || nowEp >= lastWarn + 300ULL) {
+                            lastWarn = nowEp;
+                            eventLog_.Record("tamper", "رفض توقيع رقمي غير صالح لقرار شريك الأمان",
+                                             dec.requestCode + " (" + verifyErr + ")");
+                        }
                     }
                     continue;
                 }
@@ -486,6 +494,7 @@ private:
     std::mutex cvMu_;
     std::condition_variable cv_;
     bool wakeRequested_ = false;
+    std::unordered_map<std::string, uint64_t> lastSigWarnEpoch_;
 
     static void SendMarkConsumed(const std::string& devToken, const std::string& requestCode) {
         json::Object body;

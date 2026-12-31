@@ -393,53 +393,47 @@
   ];
 
   function renderInlinePendingBadges() {
-    document.querySelectorAll(".pending-inline-badge[data-auto-injected]").forEach((el) => el.remove());
+    // Reconcile badges in place so existing pending pills stay completely static across 5s polls!
+    const desired = [];
 
     for (const [swId, field] of switchFieldMap) {
       const sw = document.getElementById(swId);
       const host = sw ? sw.closest(".group-row, .toggle-card")?.querySelector(".toggle-info") : null;
-      if (!host) continue;
-      const pend = findPendingForSetting(field);
-      if (pend) {
-        const b = makeInlinePendingBadge(pend);
-        b.dataset.autoInjected = "1";
-        host.appendChild(b);
-      }
+      const pend = host ? findPendingForSetting(field) : null;
+      if (host && pend) desired.push({ host, pend });
     }
 
     const focusPend = findPendingForSetting("focusModeForceEnabled");
     const focusCopy = document.querySelector(".focus-now-copy");
-    if (focusCopy && focusPend) {
-      const b = makeInlinePendingBadge(focusPend);
-      b.dataset.autoInjected = "1";
-      focusCopy.appendChild(b);
-    }
+    if (focusCopy && focusPend) desired.push({ host: focusCopy, pend: focusPend });
 
     const unlinkPend = findPendingForAction("UNLINK_PARTNER");
     const activeBox = document.getElementById("mobileLinkedActive");
-    if (activeBox && unlinkPend) {
-      const b = makeInlinePendingBadge(unlinkPend);
-      b.dataset.autoInjected = "1";
-      activeBox.appendChild(b);
-    }
+    if (activeBox && unlinkPend) desired.push({ host: activeBox, pend: unlinkPend });
 
     const uninstallPend = findPendingForAction("UNINSTALL");
     const unlockPanelHead = document.querySelector(".unlock-panel .panel-head > div:first-child");
-    if (unlockPanelHead && uninstallPend) {
-      const b = makeInlinePendingBadge(uninstallPend);
-      b.dataset.autoInjected = "1";
-      unlockPanelHead.appendChild(b);
-    }
+    if (unlockPanelHead && uninstallPend) desired.push({ host: unlockPanelHead, pend: uninstallPend });
 
     const switchPend = findPendingForAction("SWITCH_ACCOUNTABILITY_MODE");
     if (switchPend) {
       const targetMode = parseTargetJson(switchPend).targetMode;
       const card = document.querySelector(`#partnerModeCards .choice-card[data-mode="${targetMode}"]`);
-      if (card) {
-        const b = makeInlinePendingBadge(switchPend);
-        b.dataset.autoInjected = "1";
-        card.appendChild(b);
-      }
+      if (card) desired.push({ host: card, pend: switchPend });
+    }
+
+    const keepIds = new Set(desired.map((d) => d.pend.requestId));
+    document.querySelectorAll(".pending-inline-badge[data-auto-injected]").forEach((el) => {
+      if (!keepIds.has(el.dataset.inlinePendingId)) el.remove();
+    });
+
+    for (const { host, pend } of desired) {
+      const existing = host.querySelector(`.pending-inline-badge[data-auto-injected][data-inline-pending-id="${CSS.escape(pend.requestId)}"]`);
+      if (existing) continue;
+      host.querySelectorAll(".pending-inline-badge[data-auto-injected]").forEach((el) => el.remove());
+      const b = makeInlinePendingBadge(pend);
+      b.dataset.autoInjected = "1";
+      host.appendChild(b);
     }
   }
 
@@ -639,33 +633,54 @@
     );
   }
 
+  async function checkPartnerDecisionNow(triggerBtn = null) {
+    if (!state.online) {
+      toast("وضع المعاينة — شغّل المثبّت أولاً.", "warn");
+      return;
+    }
+    const prevText = triggerBtn ? triggerBtn.textContent : "";
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "جارٍ التحقق...";
+    }
+    try {
+      const r = await pipeCall({ cmd: "CHECK_PARTNER_SYNC" });
+      if (r && r.ok) {
+        if (r.config) applyServerConfig(r.config);
+        if (Array.isArray(r.events) && r.events.length) {
+          for (const ev of r.events) {
+            const kind = ev.status === "approved" || ev.status === "linked" ? "ok"
+              : ev.status === "denied" ? "err" : "warn";
+            toast(ev.message || ev.label, kind);
+          }
+          await refreshPending();
+          return;
+        }
+        if (Array.isArray(r.pending)) {
+          state.pendingList = r.pending;
+          updateStatusUiOnly();
+          renderPendingList();
+          renderInlinePendingBadges();
+        } else {
+          await refreshPending();
+        }
+        toast("لا يزال الطلب بانتظار قرار شريك الأمان.", "ok");
+      } else {
+        toast("تعذّر الاتصال بخادم الموافقات.", "warn");
+      }
+    } finally {
+      if (triggerBtn && triggerBtn.isConnected) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = prevText || "التحقق من القرار";
+      }
+    }
+  }
+
   function openCodeEntryModal(requestId, label, delaySeconds = 0) {
     const mode = normalizePartnerMode(state.cfg.accountability.mode);
     if (mode === "mobile_app") {
-      openModal(
-        `بانتظار قرار شريك الأمان [${requestId}]`,
-        `<div class="pending-box" style="margin:0 0 12px;">
-           <div style="font-weight:700;margin-bottom:4px;">الإجراء المطلوب فقط:</div>
-           <div>${escapeHtml(label)}</div>
-         </div>
-         <p class="muted-small" style="line-height:1.8;">تم إرسال الطلب إلى <strong>تطبيق قَيد على جوال شريك الأمان</strong>.<br/>بمجرد أن يضغط الشريك «سماح» سيُنفّذ هذا الإجراء فوراً حتى لو تأخر أو أُغلق الجهاز.</p>`,
-        async () => {
-          const r = await pipeCall({ cmd: "CHECK_PARTNER_SYNC" });
-          if (r && r.ok) {
-            if (r.config) applyServerConfig(r.config);
-            if (Array.isArray(r.events) && r.events.length) {
-              for (const ev of r.events) {
-                toast(ev.message || ev.label, ev.status === "denied" ? "err" : "ok");
-              }
-              await refreshPending();
-              return true;
-            }
-          }
-          toast("لا يزال الطلب بانتظار قرار شريك الأمان.", "ok");
-          return false;
-        },
-        "تحديث الحالة الآن"
-      );
+      // Directly check decision without popping up a second confirmation modal!
+      checkPartnerDecisionNow();
       return;
     }
 
@@ -756,7 +771,12 @@
     el.querySelectorAll("[data-p-enter]").forEach((b) => {
       b.addEventListener("click", () => {
         const item = state.pendingList.find((x) => x.requestId === b.dataset.pEnter);
-        if (item) openCodeEntryModal(item.requestId, item.detail || item.action, item.remainingSeconds || 0);
+        if (!item) return;
+        if (item.mode === "mobile_app") {
+          checkPartnerDecisionNow(b);
+        } else {
+          openCodeEntryModal(item.requestId, item.detail || item.action, item.remainingSeconds || 0);
+        }
       });
     });
     el.querySelectorAll("[data-p-cancel]").forEach((b) => {
